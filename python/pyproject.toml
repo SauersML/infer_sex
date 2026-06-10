@@ -7,7 +7,8 @@ name = "infer_sex"
 version = "0.1.0"
 description = "Infer genetic sex from variant data — Python port of the SauersML/infer_sex Rust crate."
 readme = "README.md"
-license = { text = "MIT" }
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
 authors = [{ name = "SauersML" }]
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.23"]
@@ -15,7 +16,6 @@ keywords = ["genomics", "bioinformatics", "genetics", "sex", "vcf", "plink"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Topic :: Scientific/Engineering :: Bio-Informatics",

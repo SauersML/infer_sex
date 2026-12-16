@@ -17,7 +17,6 @@ import pytest
 from infer_sex import (
     AlgorithmConstants,
     Chromosome,
-    DecisionThresholds,
     EvidenceReport,
     GenomeBuild,
     InferenceConfig,
@@ -41,14 +40,13 @@ from infer_sex import (
 # ---------------------------------------------------------------------------
 
 
-def cfg38(n_attempted_autosomes=2_000, n_attempted_y_nonpar=1_000, thresholds=None):
+def cfg38(n_attempted_autosomes=2_000, n_attempted_y_nonpar=1_000):
     return InferenceConfig(
         build=GenomeBuild.BUILD38,
         platform=PlatformDefinition(
             n_attempted_autosomes=n_attempted_autosomes,
             n_attempted_y_nonpar=n_attempted_y_nonpar,
         ),
-        thresholds=thresholds or DecisionThresholds(),
     )
 
 
@@ -99,7 +97,7 @@ def test_female_sample_calls_female():
         acc.add(Chromosome.AUTOSOME, 1_000_000 + i, i % 4 == 0)  # ~25% het
     # X non-PAR with high het rate.
     for i in range(500):
-        acc.add(Chromosome.X, X_NON_PAR_POS + i, True)
+        acc.add(Chromosome.X, X_NON_PAR_POS + 100_000 * i, True)
     # No Y variants → low Y density.
     result = acc.finish()
     assert result.final_call is InferredSex.FEMALE
@@ -146,18 +144,48 @@ def test_indeterminate_when_only_autosomes_seen():
     assert result.final_call is InferredSex.INDETERMINATE
 
 
+def _finish(auto, x, y, *, x_step=100_000):
+    """`auto`, `x` and `y` are (attempted, called, one in how many is heterozygous, or 0)."""
+    acc = SexInferenceAccumulator(cfg38(auto[0], y[0]))
+    for chrom, start, step, (_, called, het_every) in [
+        (Chromosome.AUTOSOME, 1_000_000, 100_000, auto),
+        (Chromosome.X, X_NON_PAR_POS, x_step, x),
+        (Chromosome.Y, Y_NON_PAR_POS, 100_000, y),
+    ]:
+        for i in range(called):
+            acc.add(chrom, start + step * i, het_every > 0 and i % het_every == 0)
+    return acc.finish()
+
+
+# Chromosome counts and calls for the same samples as in the tests of src/lib.rs.
 @pytest.mark.parametrize(
-    "x_is_het, call", [(True, InferredSex.FEMALE), (False, InferredSex.INDETERMINATE)]
+    "auto, x, y, x_copies, has_y, call",
+    [
+        # Without Y loci, X decides.
+        ((1_000, 500, 2), (200, 200, 1), (0, 0, 0), 2, None, InferredSex.FEMALE),
+        ((1_000, 500, 2), (200, 200, 0), (0, 0, 0), 1, None, InferredSex.MALE),
+        # A handful of loci is not a call.
+        ((1_000, 1_000, 3), (5, 5, 0), (2, 0, 0), None, None, InferredSex.INDETERMINATE),
+        ((1_000, 1_000, 3), (5, 5, 1), (2, 1, 0), None, None, InferredSex.INDETERMINATE),
+        # X and Y contradict each other.
+        ((1_000, 990, 3), (500, 500, 0), (100, 2, 0), 1, False, InferredSex.INDETERMINATE),
+        ((1_000, 990, 3), (500, 500, 3), (100, 95, 0), 2, True, InferredSex.INDETERMINATE),
+        # A missing Y alone is not a woman.
+        ((1_000, 990, 3), (5, 5, 0), (100, 2, 0), None, False, InferredSex.INDETERMINATE),
+        # Stray Y calls in a list of variants do not make a woman a man.
+        ((1_000, 1_000, 2), (500, 500, 2), (40, 40, 0), 2, None, InferredSex.FEMALE),
+    ],
 )
-def test_without_y_loci_only_a_diploid_x_decides(x_is_het, call):
-    acc = SexInferenceAccumulator(cfg38(n_attempted_y_nonpar=0))
-    for i in range(500):
-        acc.add(Chromosome.AUTOSOME, 1_000_000 + i, i % 2 == 0)
-    for i in range(200):
-        acc.add(Chromosome.X, X_NON_PAR_POS + i, x_is_het)
-    result = acc.finish()
-    assert result.report.y_genome_density is None
+def test_calls_match_the_rust_crate(auto, x, y, x_copies, has_y, call):
+    result = _finish(auto, x, y)
+    assert (result.report.x_copies, result.report.has_y) == (x_copies, has_y)
     assert result.final_call is call
+
+
+@pytest.mark.parametrize("het_every", [0, 1])
+def test_neighbouring_loci_are_one_observation(het_every):
+    result = _finish((1_000, 1_000, 3), (500, 500, het_every), (0, 0, 0), x_step=1)
+    assert result.final_call is InferredSex.INDETERMINATE
 
 
 def test_metrics_are_invariant_to_uniform_scaling():
@@ -219,7 +247,7 @@ def test_add_batch_matches_streaming_path():
 
     chrom_objs = [Chromosome.AUTOSOME, Chromosome.X, Chromosome.Y]
 
-    cfg = cfg38()
+    cfg = cfg38(n_attempted_autosomes=5_000)
     a_stream = SexInferenceAccumulator(cfg)
     a_batch = SexInferenceAccumulator(cfg)
     for i in range(n):
@@ -227,6 +255,7 @@ def test_add_batch_matches_streaming_path():
 
     a_batch.add_batch(codes, pos, het)
     assert a_stream.snapshot() == a_batch.snapshot()
+    assert a_stream.finish() == a_batch.finish()
 
 
 def test_add_batch_accepts_string_chromosomes():
@@ -289,7 +318,7 @@ def test_add_batch_accepts_chromosome_enum_values():
 
 def test_sexinferer_infer_from_records():
     records = [(Chromosome.AUTOSOME, 1_000_000 + i, i % 4 == 0) for i in range(1_500)]
-    records += [(Chromosome.X, X_NON_PAR_POS + i, True) for i in range(500)]
+    records += [(Chromosome.X, X_NON_PAR_POS + 100_000 * i, True) for i in range(500)]
     result = SexInferer(
         build="hg38",
         platform=PlatformDefinition(n_attempted_autosomes=2_000, n_attempted_y_nonpar=1_000),
@@ -332,9 +361,10 @@ def test_infer_from_vcf_plain(tmp_path):
     vcf = tmp_path / "sample.vcf"
     lines = []
     for i in range(1_500):
-        lines.append(f"1\t{1_000_000 + i}\t.\tA\tG\t.\t.\t.\tGT\t0/0")
+        gt = "0/1" if i % 4 == 0 else "0/0"
+        lines.append(f"1\t{1_000_000 + i}\t.\tA\tG\t.\t.\t.\tGT\t{gt}")
     for i in range(500):
-        lines.append(f"X\t{X_NON_PAR_POS + i}\t.\tA\tG\t.\t.\t.\tGT\t0/1")
+        lines.append(f"X\t{X_NON_PAR_POS + 100_000 * i}\t.\tA\tG\t.\t.\t.\tGT\t0/1")
     _make_vcf(vcf, lines)
     result = infer_from_vcf(
         vcf,
@@ -627,7 +657,7 @@ def test_plink_fileset_with_its_own_platform(tmp_path, x, y):
     """A male and a female from one fileset, in both of PLINK's chromosome spellings."""
     prefix = tmp_path / "ds"
     variants = [("1", 1_000_000 + i, 2 * (i % 2), 2 * (i % 2)) for i in range(400)]
-    variants += [(x, X_NON_PAR_POS + i, 0, 2 * (i % 2)) for i in range(200)]
+    variants += [(x, X_NON_PAR_POS + 250_000 * i, 0, 2 * (i % 2)) for i in range(200)]
     variants += [(y, Y_NON_PAR_POS + i, 0, 1) for i in range(100)]
     # Every autosomal site is called, so counting MT as one would exceed the platform.
     variants += [("26", 100 + i, 0, 0) for i in range(10)]

@@ -11,8 +11,8 @@
 //!
 //! ```
 //! use infer_sex::{
-//!     Chromosome, DecisionThresholds, GenomeBuild, InferenceConfig, InferenceResult,
-//!     InferredSex, PlatformDefinition, SexInferenceAccumulator, VariantInfo,
+//!     Chromosome, GenomeBuild, InferenceConfig, InferredSex, PlatformDefinition,
+//!     SexInferenceAccumulator, VariantInfo,
 //! };
 //!
 //! let config = InferenceConfig {
@@ -21,33 +21,34 @@
 //!         n_attempted_autosomes: 2_000,
 //!         n_attempted_y_nonpar: 1_000,
 //!     },
-//!     thresholds: Some(DecisionThresholds::default()),
 //! };
 //!
+//! // Every fourth call is heterozygous, on the autosomes and on X, and none of the Y was read.
 //! let mut acc = SexInferenceAccumulator::new(config);
-//! let variants = vec![
-//!     // Autosomal signal for normalization.
-//!     VariantInfo { chrom: Chromosome::Autosome, pos: 1_000_000, is_heterozygous: true },
-//!     VariantInfo { chrom: Chromosome::Autosome, pos: 2_000_000, is_heterozygous: false },
-//!     // X non-PAR heterozygosity (diploid X implies female).
-//!     VariantInfo { chrom: Chromosome::X, pos: 10_000_000, is_heterozygous: true },
-//!     VariantInfo { chrom: Chromosome::X, pos: 20_000_000, is_heterozygous: true },
-//! ];
-//!
-//! for v in &variants {
-//!     acc.process_variant(v);
+//! for i in 0..2_000 {
+//!     let is_heterozygous = i % 4 == 0;
+//!     let pos = 10_000_000 + 50_000 * i;
+//!     acc.process_variant(&VariantInfo { chrom: Chromosome::Autosome, pos, is_heterozygous });
+//!     acc.process_variant(&VariantInfo { chrom: Chromosome::X, pos, is_heterozygous });
 //! }
 //!
-//! let result: InferenceResult = acc.finish().expect("valid platform counts");
+//! let result = acc.finish().expect("valid platform counts");
 //! assert_eq!(result.final_call, InferredSex::Female);
 //! println!("Report: {:?}", result.report);
 //! ```
 //!
-//! The library returns `InferredSex::Male`, `InferredSex::Female`, or
-//! `InferredSex::Indeterminate` when no sex-chromosome evidence is observed, or
-//! when the platform has no Y loci and X does not look diploid. If you do not supply
-//! [`DecisionThresholds`], the default ones are used. The report has the underlying metrics for
-//! custom downstream logic.
+//! # The call
+//!
+//! Two questions are answered separately, each by a rate relative to the sample's own autosomes:
+//!
+//! * How many X chromosomes? One X is never heterozygous, apart from errors.
+//! * Is there a Y chromosome? Without one, its loci are mostly not called.
+//!
+//! The rate has to be on one side of a gap, and the other answer has to make it improbable: less
+//! than 1 in 1,000 for the number of loci read. A Y or one X is male, two X are female. The call is
+//! `InferredSex::Indeterminate` when neither question has an answer, and when the answers contradict
+//! each other, as with one X and no Y, two X and a Y, or a mixture of two people. A missing Y alone
+//! is no call either: some men have lost the Y in the sampled tissue.
 //!
 //! ## Platform definitions (`n_attempted_*`)
 //!
@@ -59,6 +60,8 @@
 //! The variant stream passed to [`SexInferenceAccumulator`] must be derived from the
 //! same locus set; down-sampling autosomes for speed requires that
 //! `n_attempted_autosomes` reflect the down-sampled set.
+
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenomeBuild {
@@ -151,30 +154,9 @@ pub struct PlatformDefinition {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DecisionThresholds {
-    /// Slope of the linear decision boundary used to differentiate samples.
-    pub slope: f64,
-    /// Intercept of the linear decision boundary used to differentiate samples.
-    pub intercept: f64,
-}
-
-impl Default for DecisionThresholds {
-    fn default() -> Self {
-        Self {
-            slope: 0.3566,
-            intercept: 0.2738,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InferenceConfig {
     pub build: GenomeBuild,
     pub platform: PlatformDefinition,
-    /// Optional threshold set used to derive a binary call when sex evidence is
-    /// observed. If omitted, default heuristics are applied to force a
-    /// Male/Female decision.
-    pub thresholds: Option<DecisionThresholds>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +191,10 @@ pub struct EvidenceReport {
     pub x_autosome_het_ratio: Option<f64>,
     /// Composite index combining Y density and X normalization.
     pub composite_sex_index: Option<f64>,
+    /// 1 or 2, or `None` when the X calls do not tell.
+    pub x_copies: Option<u8>,
+    /// Whether a Y chromosome was read, or `None` when the Y calls do not tell.
+    pub has_y: Option<bool>,
 
     // Raw counts for QC/debugging.
     pub auto_valid_count: u64,
@@ -240,6 +226,7 @@ pub struct SexInferenceAccumulator {
     config: InferenceConfig,
     constants: AlgorithmConstants,
     report: EvidenceReport,
+    x_windows: HashSet<u64>,
 }
 
 impl SexInferenceAccumulator {
@@ -248,6 +235,7 @@ impl SexInferenceAccumulator {
             constants: AlgorithmConstants::from_build(config.build),
             config,
             report: EvidenceReport::default(),
+            x_windows: HashSet::new(),
         }
     }
 
@@ -266,6 +254,7 @@ impl SexInferenceAccumulator {
                 } else if self.constants.is_in_x_non_par(variant.pos) {
                     report.x_non_par_valid_count += 1;
                     report.x_non_par_het_count += het;
+                    self.x_windows.insert(variant.pos / X_WINDOW);
                 }
             }
             Chromosome::Y => {
@@ -327,38 +316,75 @@ impl SexInferenceAccumulator {
             .zip(report.x_autosome_het_ratio)
             .map(|(y, x)| y / (x + epsilon));
 
-        let final_call = classify_sex(
-            report.y_genome_density,
-            report.x_autosome_het_ratio,
-            self.config.thresholds.unwrap_or_default(),
-        );
+        let rate = |count: u64, total: u64| (total > 0).then(|| count as f64 / total as f64);
+        let x_loci = report.x_non_par_valid_count as f64;
+        let x_windows = self.x_windows.len() as f64;
+        report.x_copies = rate(report.x_non_par_het_count, report.x_non_par_valid_count)
+            .zip(rate(report.auto_het_count, report.auto_valid_count))
+            .filter(|_| report.auto_het_count >= MIN_AUTOSOMAL_HETS)
+            .and_then(|(observed, autosomal)| {
+                // More heterozygous calls than windows, seen or expected, are one for each window.
+                let trials = |rate: f64| x_loci.min(x_windows / rate.max(observed));
+                side_of_gap(observed, autosomal, X_HET_RATIO_GAP, trials)
+            })
+            .map(|two| 1 + u8::from(two));
+        let y_loci = platform.n_attempted_y_nonpar;
+        report.has_y = rate(report.y_non_par_valid_count, y_loci)
+            .zip(rate(report.auto_valid_count, platform.n_attempted_autosomes))
+            // A Y without a missing call may be a list of only those loci that were called.
+            .filter(|&(observed, autosomal)| observed < 1.0 && autosomal > 0.0)
+            .and_then(|(observed, autosomal)| {
+                side_of_gap(observed, autosomal, Y_DENSITY_GAP, |_| y_loci as f64)
+            });
+
+        let final_call = match (report.x_copies, report.has_y) {
+            (Some(1) | None, Some(true)) | (Some(1), None) => InferredSex::Male,
+            // A missing Y alone does not make a woman: some men have lost it in the sampled tissue.
+            (Some(2), Some(false) | None) => InferredSex::Female,
+            _ => InferredSex::Indeterminate,
+        };
         Ok(InferenceResult { final_call, report })
     }
 }
 
-/// X-to-autosome heterozygosity ratio from which X is visibly diploid. Used only when there is no
-/// Y evidence to weigh it against.
-const DIPLOID_X_HET_RATIO: f64 = 0.4;
+/// Neighbouring X variants are inherited together, so a woman is often heterozygous at all of them
+/// or at none. A window of this many base pairs counts as one heterozygous call at most.
+const X_WINDOW: u64 = 250_000;
 
-fn classify_sex(
-    y_density: Option<f64>,
-    x_auto_ratio: Option<f64>,
-    thresholds: DecisionThresholds,
-) -> InferredSex {
-    let Some(y) = y_density else {
-        // No Y locus was looked at, which is not the same as Y being absent.
-        return match x_auto_ratio {
-            Some(x) if x >= DIPLOID_X_HET_RATIO => InferredSex::Female,
-            _ => InferredSex::Indeterminate,
-        };
+/// X heterozygosity relative to the autosomes: below the first with one X, above the second with
+/// two. On the Omni 2.5 and Affymetrix 6.0 arrays of the 1000 Genomes Project, 99.7% of men are
+/// below 0.09 and 99% of women above 0.5.
+const X_HET_RATIO_GAP: (f64, f64) = (0.2, 0.35);
+
+/// Y call rate relative to the autosomes: below the first without a Y, above the second with one.
+/// On the same arrays all women are at 0.28 or below and 99% of men above 0.67.
+const Y_DENSITY_GAP: (f64, f64) = (0.3, 0.6);
+
+/// Fewer heterozygous autosomal calls than this do not measure heterozygosity.
+const MIN_AUTOSOMAL_HETS: u64 = 10;
+
+/// Which side of `gap` the `observed` rate is on: `Some(false)` below it, `Some(true)` above it, and
+/// `None` inside it or when the far side is not improbable enough. The gap is relative to the
+/// `autosomal` rate, and `trials` is how many independent trials a true rate would have had.
+fn side_of_gap(
+    observed: f64,
+    autosomal: f64,
+    gap: (f64, f64),
+    trials: impl Fn(f64) -> f64,
+) -> Option<bool> {
+    // The Chernoff bound on the tail of the binomial, which holds for any number of trials.
+    let excludes = |other: f64| {
+        let term = |p: f64, q: f64| if p > 0.0 { p * (p / q).ln() } else { 0.0 };
+        let divergence = term(observed, other) + term(1.0 - observed, 1.0 - other);
+        trials(other) * divergence >= 1_000_f64.ln()
     };
-    let x = x_auto_ratio.unwrap_or(0.0);
-    let calculated_threshold = (thresholds.slope * x) + thresholds.intercept;
-
-    if y > calculated_threshold {
-        InferredSex::Male
+    let (low, high) = (gap.0 * autosomal, gap.1 * autosomal);
+    if observed < low && excludes(high) {
+        Some(false)
+    } else if observed > high && excludes(low) {
+        Some(true)
     } else {
-        InferredSex::Female
+        None
     }
 }
 
@@ -383,11 +409,10 @@ mod tests {
                 n_attempted_autosomes,
                 n_attempted_y_nonpar,
             },
-            thresholds: None,
         })
     }
 
-    /// Adds `n` neighbouring variants; every `het_every`th one is heterozygous, none if it is 0.
+    /// Adds `n` variants along the chromosome; every `het_every`th one is heterozygous, none if it is 0.
     fn feed(
         acc: &mut SexInferenceAccumulator,
         chrom: Chromosome,
@@ -398,7 +423,7 @@ mod tests {
         for i in 0..n {
             acc.process_variant(&VariantInfo {
                 chrom,
-                pos: start + i,
+                pos: start + 100_000 * i,
                 is_heterozygous: het_every > 0 && i % het_every == 0,
             });
         }
@@ -465,17 +490,81 @@ mod tests {
     }
 
     #[test]
-    fn without_y_loci_only_a_diploid_x_decides() {
-        for (het_every, call) in [(1, InferredSex::Female), (0, InferredSex::Indeterminate)] {
+    fn without_y_loci_x_decides() {
+        for (het_every, call) in [(1, InferredSex::Female), (0, InferredSex::Male)] {
             let mut acc = accumulator(1_000, 0);
             feed(&mut acc, Chromosome::Autosome, AUTOSOME, 500, 2);
             feed(&mut acc, Chromosome::X, X, 200, het_every);
 
             let InferenceResult { final_call, report } = acc.finish().unwrap();
             assert_eq!(report.y_genome_density, None);
-            assert_eq!(report.x_autosome_het_ratio.unwrap() > 0.5, het_every == 1);
             assert_eq!(final_call, call);
         }
+    }
+
+    #[test]
+    fn a_handful_of_loci_is_not_a_call() {
+        for (het_every, y_calls) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let mut acc = accumulator(1_000, 2);
+            feed(&mut acc, Chromosome::Autosome, AUTOSOME, 1_000, 3);
+            feed(&mut acc, Chromosome::X, X, 5, het_every);
+            feed(&mut acc, Chromosome::Y, Y, y_calls, 0);
+            assert_eq!(acc.finish().unwrap().final_call, InferredSex::Indeterminate);
+        }
+    }
+
+    #[test]
+    fn neighbouring_loci_are_one_observation() {
+        for is_heterozygous in [false, true] {
+            let mut acc = accumulator(1_000, 0);
+            feed(&mut acc, Chromosome::Autosome, AUTOSOME, 1_000, 3);
+            for pos in X..X + 500 {
+                acc.process_variant(&VariantInfo {
+                    chrom: Chromosome::X,
+                    pos,
+                    is_heterozygous,
+                });
+            }
+            assert_eq!(acc.finish().unwrap().final_call, InferredSex::Indeterminate);
+        }
+    }
+
+    #[test]
+    fn x_and_y_that_contradict_each_other_are_not_a_call() {
+        for (het_every, y_calls, x_copies, has_y) in [(0, 2, 1, false), (3, 95, 2, true)] {
+            let mut acc = accumulator(1_000, 100);
+            feed(&mut acc, Chromosome::Autosome, AUTOSOME, 990, 3);
+            feed(&mut acc, Chromosome::X, X, 500, het_every);
+            feed(&mut acc, Chromosome::Y, Y, y_calls, 0);
+
+            let InferenceResult { final_call, report } = acc.finish().unwrap();
+            assert_eq!((report.x_copies, report.has_y), (Some(x_copies), Some(has_y)));
+            assert_eq!(final_call, InferredSex::Indeterminate);
+        }
+    }
+
+    #[test]
+    fn a_missing_y_alone_is_not_a_woman() {
+        let mut acc = accumulator(1_000, 100);
+        feed(&mut acc, Chromosome::Autosome, AUTOSOME, 990, 3);
+        feed(&mut acc, Chromosome::X, X, 5, 0);
+        feed(&mut acc, Chromosome::Y, Y, 2, 0);
+
+        let InferenceResult { final_call, report } = acc.finish().unwrap();
+        assert_eq!((report.x_copies, report.has_y), (None, Some(false)));
+        assert_eq!(final_call, InferredSex::Indeterminate);
+    }
+
+    #[test]
+    fn stray_y_calls_in_a_list_of_variants_do_not_make_a_woman_a_man() {
+        let mut acc = accumulator(1_000, 40);
+        feed(&mut acc, Chromosome::Autosome, AUTOSOME, 1_000, 2);
+        feed(&mut acc, Chromosome::X, X, 500, 2);
+        feed(&mut acc, Chromosome::Y, Y, 40, 0);
+
+        let InferenceResult { final_call, report } = acc.finish().unwrap();
+        assert_eq!((report.x_copies, report.has_y), (Some(2), None));
+        assert_eq!(final_call, InferredSex::Female);
     }
 
     #[test]
@@ -553,7 +642,6 @@ mod tests {
         let mut acc = SexInferenceAccumulator::new(InferenceConfig {
             build,
             platform,
-            thresholds: None,
         });
         for (chrom, pos, genotype) in rows
             .iter()

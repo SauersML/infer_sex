@@ -36,22 +36,40 @@ Two measurements decide the call. Both are relative to the sample's own autosome
 1.  **Y density:** the share of attempted Y loci outside the pseudoautosomal regions (PAR) that were called, divided by the same share for the autosomes. Near 0 without a Y chromosome.
 2.  **X heterozygosity ratio:** the heterozygosity of X outside the PAR, divided by that of the autosomes. Near 0 with a single X chromosome.
 
-The call is `Male` when
+Each answers one question: how many X chromosomes, and is there a Y? The rate has to be on one side of a gap, and the other answer has to be improbable: less than 1 in 1,000 for the number of loci read.
 
-```text
-y_density > 0.3566 * x_ratio + 0.2738
-```
+| Rate | Below | Above |
+|---|---|---|
+| X heterozygosity ratio | 0.2: one X | 0.35: two X |
+| Y density | 0.3: no Y | 0.6: a Y |
 
-and `Female` otherwise. `DecisionThresholds` replaces the slope and intercept. The call is `Indeterminate` when nothing on X or Y was observed.
+The two answers together make the call:
 
-Without attempted Y loci there is no Y density, and a missing Y cannot be told from an untested one. The call is then `Female` if the X ratio is at least 0.4, and `Indeterminate` otherwise.
+| | A Y | No Y | No answer |
+|---|---|---|---|
+| One X | `Male` | `Indeterminate` | `Male` |
+| Two X | `Indeterminate` | `Female` | `Female` |
+| No answer | `Male` | `Indeterminate` | `Indeterminate` |
 
-Variants in the PAR, and on contigs other than 1-22, X and Y, enter neither measurement. The number of attempted loci has to come from the same set of sites as the variants: with a VCF that lists only a sample's variants, every listed Y site is a called one, and the Y density says nothing.
+A question has no answer when, for example, only a handful of loci were read. One X without a Y, or two X with one, can also be a mixture of two people. A missing Y alone is no call, because some men have lost the Y in the sampled tissue.
+
+Neighbouring X variants are inherited together, so a window of 250 kb counts as one heterozygous call at most.
+
+The gaps come from the Omni 2.5 and Affymetrix 6.0 arrays of the 1000 Genomes Project: 99.7% of men have an X ratio below 0.09 and 99% of women one above 0.5; all women have a Y density of at most 0.28 and 99% of men one above 0.67. On those same arrays, with all their loci, this many people get the wrong call or none:
+
+| | People | Wrong, with Y loci | No call, with Y loci | Wrong, without | No call, without |
+|---|---|---|---|---|---|
+| Omni 2.5 | 2,275 | 1 | 14 | 11 | 2 |
+| Affymetrix 6.0 | 3,450 | 1 | 15 | 7 | 7 |
+
+The gaps have not been tested on any other array.
+
+Variants in the PAR, and on contigs other than 1-22, X and Y, enter neither measurement. The number of attempted loci has to come from the same set of sites as the variants: with a VCF that lists only a sample's variants, every listed Y site is a called one. So a Y on which no call is missing is left out, and X decides. X alone cannot tell a man with two X chromosomes from a woman: he is called `Female`.
 
 ## API Overview
 
-*   `InferenceConfig`: The genome build (`Build37` or `Build38`), the attempted locus counts, and optional thresholds.
+*   `InferenceConfig`: The genome build (`Build37` or `Build38`), and the attempted locus counts.
 *   `VariantInfo`: The input struct representing a single variant's chromosome, position, and heterozygosity.
 *   `SexInferenceAccumulator`: The main state machine that consumes `VariantInfo` structs.
 *   `InferenceResult`: The final output, containing the `final_call` (`InferredSex`) and the `report`. The call may be `Indeterminate`, see above.
-*   `EvidenceReport`: The Y density, the X heterozygosity ratio, and the counts they come from.
+*   `EvidenceReport`: The Y density, the X heterozygosity ratio, the answers to the two questions, and the counts they come from.

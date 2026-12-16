@@ -1,12 +1,6 @@
-"""Core implementation of the infer_sex public API.
+"""The algorithm of the Rust crate (src/lib.rs), and readers for VCF and PLINK files.
 
-Mirrors the Rust crate `infer_sex` (see top-level `src/lib.rs` in this
-repo) line-for-line on numerics. Differences:
-
-* Pythonic `enum.Enum` + frozen `@dataclass`es replace the Rust enums/structs.
-* Streaming `process_variant` is exposed as `add()`; a numpy-vectorised
-  `add_batch()` is provided for high-throughput inputs.
-* Convenience constructors read directly from VCF and PLINK fileset prefixes.
+Coordinates and constants are those of the crate: change them only in both.
 """
 
 from __future__ import annotations
@@ -15,17 +9,36 @@ import gzip
 import math
 import os
 import warnings
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 from enum import Enum
 from itertools import islice
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Optional, Tuple, Union
+from typing import Callable
 
 import numpy as np
 
-# Numbers below are taken verbatim from src/lib.rs::AlgorithmConstants::from_build
-# Adjusting them here would diverge Python from Rust — don't, unless you also
-# update the Rust crate.
+__all__ = [
+    "SexInferer",
+    "SexInferenceAccumulator",
+    "InferenceConfig",
+    "InferenceResult",
+    "EvidenceReport",
+    "PlatformDefinition",
+    "AlgorithmConstants",
+    "GenomeBuild",
+    "Chromosome",
+    "InferredSex",
+    "VariantInfo",
+    "InferenceError",
+    "InvalidPlatformCounts",
+    "ObservedExceedsAttempted",
+    "infer_from_records",
+    "infer_from_vcf",
+    "infer_from_plink",
+    "platform_from_bim",
+    "platform_from_vcf",
+]
 
 _PAR_COORDS = {
     "build37": dict(
@@ -61,27 +74,18 @@ class GenomeBuild(str, Enum):
     BUILD38 = "build38"
 
     @classmethod
-    def parse(cls, value: Union[str, "GenomeBuild"]) -> "GenomeBuild":
+    def parse(cls, value: str | GenomeBuild) -> GenomeBuild:
         if isinstance(value, cls):
             return value
         norm = str(value).strip().lower().replace("-", "").replace("_", "")
-        aliases = {
-            "build37": cls.BUILD37,
-            "37": cls.BUILD37,
-            "hg19": cls.BUILD37,
-            "grch37": cls.BUILD37,
-            "build38": cls.BUILD38,
-            "38": cls.BUILD38,
-            "hg38": cls.BUILD38,
-            "grch38": cls.BUILD38,
-        }
-        try:
-            return aliases[norm]
-        except KeyError:
-            raise ValueError(
-                f"Unknown genome build {value!r}; expected one of "
-                "'build37'/'hg19'/'grch37' or 'build38'/'hg38'/'grch38'."
-            ) from None
+        if norm in ("build37", "37", "hg19", "grch37"):
+            return cls.BUILD37
+        if norm in ("build38", "38", "hg38", "grch38"):
+            return cls.BUILD38
+        raise ValueError(
+            f"Unknown genome build {value!r}; expected one of "
+            "'build37'/'hg19'/'grch37' or 'build38'/'hg38'/'grch38'."
+        )
 
 
 class Chromosome(str, Enum):
@@ -92,12 +96,10 @@ class Chromosome(str, Enum):
     Y = "y"
 
 
-# Numeric encoding for the vectorised batch path. Keep stable: end-users may
-# build batches against these codes.
-_CHROM_CODE_AUTO = 0
-_CHROM_CODE_X = 1
-_CHROM_CODE_Y = 2
-_CHROM_CODE_IGNORED = -1
+# `add_batch` takes these codes in place of names, so keep them stable.
+_AUTOSOME, _X, _Y = range(3)
+_IGNORED = -1
+_CHROMOSOMES = (Chromosome.AUTOSOME, Chromosome.X, Chromosome.Y)
 
 
 class InferredSex(str, Enum):
@@ -145,18 +147,17 @@ class PlatformDefinition:
 class AlgorithmConstants:
     """PAR/non-PAR ranges for a given build."""
 
-    par1_x: Tuple[int, int]
-    non_par_x: Tuple[int, int]
-    par2_x: Tuple[int, int]
-    par1_y: Tuple[int, int]
-    non_par_y: Tuple[int, int]
-    par2_y: Tuple[int, int]
+    par1_x: tuple[int, int]
+    non_par_x: tuple[int, int]
+    par2_x: tuple[int, int]
+    par1_y: tuple[int, int]
+    non_par_y: tuple[int, int]
+    par2_y: tuple[int, int]
     epsilon: float = _EPSILON
 
     @classmethod
-    def from_build(cls, build: Union[str, GenomeBuild]) -> "AlgorithmConstants":
-        b = GenomeBuild.parse(build)
-        return cls(**_PAR_COORDS[b.value])
+    def from_build(cls, build: str | GenomeBuild) -> AlgorithmConstants:
+        return cls(**_PAR_COORDS[GenomeBuild.parse(build).value])
 
     # These take one position or an array of them.
 
@@ -173,7 +174,7 @@ class AlgorithmConstants:
         return _is_within(pos, self.non_par_y)
 
 
-def _is_within(pos, bounds: Tuple[int, int]):
+def _is_within(pos, bounds: tuple[int, int]):
     return (bounds[0] <= pos) & (pos <= bounds[1])
 
 
@@ -207,13 +208,13 @@ class EvidenceReport:
     computable (typically because a denominator was zero).
     """
 
-    y_genome_density: Optional[float] = None
-    x_autosome_het_ratio: Optional[float] = None
-    composite_sex_index: Optional[float] = None
+    y_genome_density: float | None = None
+    x_autosome_het_ratio: float | None = None
+    composite_sex_index: float | None = None
     #: 1 or 2, or ``None`` when the X calls do not tell.
-    x_copies: Optional[int] = None
+    x_copies: int | None = None
     #: Whether a Y chromosome was read, or ``None`` when the Y calls do not tell.
-    has_y: Optional[bool] = None
+    has_y: bool | None = None
 
     auto_valid_count: int = 0
     auto_het_count: int = 0
@@ -251,34 +252,28 @@ def _coerce_chromosome(value) -> Chromosome:
     if isinstance(value, Chromosome):
         return value
     if isinstance(value, (int, np.integer)):
-        if value not in _CODE_TO_CHROMOSOME:
+        if value not in range(3):
             raise ValueError(
                 f"chromosome code {value!r} is not one of 0 (autosome), 1 (X), 2 (Y)"
             )
-        return _CODE_TO_CHROMOSOME[value]
+        return _CHROMOSOMES[value]
     code = _classify_chromosome_token(value)
-    if code == _CHROM_CODE_IGNORED:
+    if code == _IGNORED:
         raise ValueError(f"{value!r} is not an autosome, X or Y.")
-    return _CODE_TO_CHROMOSOME[code]
+    return _CHROMOSOMES[code]
 
-
-_CODE_TO_CHROMOSOME = {
-    _CHROM_CODE_AUTO: Chromosome.AUTOSOME,
-    _CHROM_CODE_X: Chromosome.X,
-    _CHROM_CODE_Y: Chromosome.Y,
-}
 
 # PLINK writes the sex chromosomes and mitochondrion as 23 to 26 unless told otherwise. Its 25,
 # also written XY, is the pseudoautosomal region, given in X coordinates.
 _NAME_TO_CODE = {
-    "AUTOSOME": _CHROM_CODE_AUTO,
-    **{str(n): _CHROM_CODE_AUTO for n in range(1, 23)},
-    "X": _CHROM_CODE_X,
-    "23": _CHROM_CODE_X,
-    "25": _CHROM_CODE_X,
-    "XY": _CHROM_CODE_X,
-    "Y": _CHROM_CODE_Y,
-    "24": _CHROM_CODE_Y,
+    "AUTOSOME": _AUTOSOME,
+    **{str(n): _AUTOSOME for n in range(1, 23)},
+    "X": _X,
+    "23": _X,
+    "25": _X,
+    "XY": _X,
+    "Y": _Y,
+    "24": _Y,
 }
 _MITOCHONDRIAL_NAMES = {"M", "MT", "MITO", "26"}
 
@@ -290,22 +285,18 @@ def _chromosome_name(raw) -> str:
 
 def _classify_chromosome_token(raw) -> int:
     """Code of a chromosome in any common spelling; every contig but 1-22, X and Y is ignored."""
-    return _NAME_TO_CODE.get(_chromosome_name(raw), _CHROM_CODE_IGNORED)
+    return _NAME_TO_CODE.get(_chromosome_name(raw), _IGNORED)
 
 
 def _chromosome_codes_from_strings(values: np.ndarray) -> np.ndarray:
-    values = values.astype(object).tolist()
+    # Text, unlike bytes, has the names that `_NAME_TO_CODE` knows.
+    values = (values.astype(str) if values.dtype.kind == "S" else values).tolist()
     codes = {value: _classify_chromosome_token(value) for value in set(values)}
     return np.array([codes[value] for value in values], dtype=np.int8)
 
 
 class SexInferenceAccumulator:
-    """Streaming accumulator — mirrors `SexInferenceAccumulator` in Rust.
-
-    Build one via `SexInferer.accumulator()` (or directly from a config),
-    feed variants in via `add()` / `add_batch()` / `add_variants()`, and
-    finalise with `finish()`.
-    """
+    """Counts variants given by `add()`, `add_batch()` or `add_variants()`; `finish()` makes the call."""
 
     __slots__ = ("_config", "_constants", "_counts", "_x_windows")
 
@@ -318,7 +309,7 @@ class SexInferenceAccumulator:
         self._counts = np.zeros(8, dtype=np.int64)
         self._x_windows = set()
 
-    def add(self, chrom, pos: int, is_heterozygous: bool) -> "SexInferenceAccumulator":
+    def add(self, chrom, pos: int, is_heterozygous: bool) -> SexInferenceAccumulator:
         """Add one observation. Returns self for chaining.
 
         Mitochondrial observations are ignored: the platform counts leave them
@@ -348,7 +339,7 @@ class SexInferenceAccumulator:
                 self._counts[6] += 1
         return self
 
-    def add_variants(self, variants: Iterable[VariantInfo]) -> "SexInferenceAccumulator":
+    def add_variants(self, variants: Iterable[VariantInfo]) -> SexInferenceAccumulator:
         """Add an iterable of `VariantInfo`s. Returns self."""
         for v in variants:
             self.add(v.chrom, v.pos, v.is_heterozygous)
@@ -359,7 +350,7 @@ class SexInferenceAccumulator:
         chrom,
         pos,
         is_heterozygous,
-    ) -> "SexInferenceAccumulator":
+    ) -> SexInferenceAccumulator:
         """Add a batch of observations via numpy. Returns self.
 
         ``chrom`` may be:
@@ -373,11 +364,9 @@ class SexInferenceAccumulator:
         pos = np.asarray(pos, dtype=np.int64)
         het = np.asarray(is_heterozygous, dtype=bool)
 
-        chrom_arr = np.asarray(chrom)
-        if chrom_arr.dtype.kind in ("U", "S", "O"):
-            codes = _chromosome_codes_from_strings(chrom_arr)
-        else:
-            codes = np.asarray(chrom, dtype=np.int8)
+        codes = np.asarray(chrom)
+        if codes.dtype.kind in "USO":
+            codes = _chromosome_codes_from_strings(codes)
 
         if pos.shape != codes.shape or het.shape != codes.shape:
             raise ValueError(
@@ -386,9 +375,7 @@ class SexInferenceAccumulator:
             )
 
         c = self._constants
-        autosomal, on_x, on_y = (
-            codes == code for code in (_CHROM_CODE_AUTO, _CHROM_CODE_X, _CHROM_CODE_Y)
-        )
+        autosomal, on_x, on_y = (codes == code for code in range(3))
         x_non_par = on_x & c.is_in_x_non_par(pos)
         x_par = on_x & c.is_in_x_par(pos)
         self._counts += [
@@ -419,7 +406,6 @@ class SexInferenceAccumulator:
             raise InvalidPlatformCounts("n_attempted_autosomes must be > 0")
 
         report = self.snapshot()
-
         if report.auto_valid_count > platform.n_attempted_autosomes:
             raise ObservedExceedsAttempted(
                 "observed autosomal variants exceed platform definition "
@@ -430,40 +416,21 @@ class SexInferenceAccumulator:
                 "observed Y non-PAR variants exceed platform definition "
                 f"({report.y_non_par_valid_count} > {platform.n_attempted_y_nonpar})"
             )
+        if not self._counts[2:].any():  # Nothing on X or Y.
+            return InferenceResult(InferredSex.INDETERMINATE, report)
 
-        total_sex_observed = (
-            report.x_non_par_valid_count
-            + report.x_par_valid_count
-            + report.y_non_par_valid_count
-            + report.y_par_valid_count
-        )
-        if total_sex_observed == 0:
-            return InferenceResult(final_call=InferredSex.INDETERMINATE, report=report)
-
-        y_density: Optional[float]
-        if report.auto_valid_count == 0 or platform.n_attempted_y_nonpar == 0:
-            y_density = None
-        else:
-            auto_rate = (report.auto_valid_count + c.epsilon) / platform.n_attempted_autosomes
+        auto_valid = report.auto_valid_count + c.epsilon
+        if report.auto_valid_count > 0 and platform.n_attempted_y_nonpar > 0:
             y_rate = report.y_non_par_valid_count / platform.n_attempted_y_nonpar
-            y_density = y_rate / auto_rate
-
-        x_auto_ratio: Optional[float]
-        if report.auto_valid_count == 0 or report.x_non_par_valid_count == 0:
-            x_auto_ratio = None
-        else:
-            auto_het_rate = report.auto_het_count / (report.auto_valid_count + c.epsilon)
+            report.y_genome_density = y_rate / (auto_valid / platform.n_attempted_autosomes)
+        if report.auto_valid_count > 0 and report.x_non_par_valid_count > 0:
+            auto_het_rate = report.auto_het_count / auto_valid
             x_het_rate = report.x_non_par_het_count / (report.x_non_par_valid_count + c.epsilon)
-            x_auto_ratio = x_het_rate / (auto_het_rate + c.epsilon)
-
-        if y_density is not None and x_auto_ratio is not None:
-            composite = y_density / (x_auto_ratio + c.epsilon)
-        else:
-            composite = None
-
-        report.y_genome_density = y_density
-        report.x_autosome_het_ratio = x_auto_ratio
-        report.composite_sex_index = composite
+            report.x_autosome_het_ratio = x_het_rate / (auto_het_rate + c.epsilon)
+        if report.y_genome_density is not None and report.x_autosome_het_ratio is not None:
+            report.composite_sex_index = report.y_genome_density / (
+                report.x_autosome_het_ratio + c.epsilon
+            )
 
         if report.auto_het_count >= _MIN_AUTOSOMAL_HETS and report.x_non_par_valid_count > 0:
             observed = report.x_non_par_het_count / report.x_non_par_valid_count
@@ -507,9 +474,9 @@ _CALLS = {
 def _side_of_gap(
     observed: float,
     autosomal: float,
-    gap: Tuple[float, float],
+    gap: tuple[float, float],
     trials: Callable[[float], float],
-) -> Optional[bool]:
+) -> bool | None:
     """``side_of_gap`` of src/lib.rs."""
 
     def excludes(other: float) -> bool:
@@ -526,15 +493,11 @@ def _side_of_gap(
 
 
 class SexInferer:
-    """Convenience façade over `SexInferenceAccumulator`.
-
-    Most users only need this class. Construct once per dataset/platform and
-    call one of the `infer_from_*` methods to get an `InferenceResult`.
-    """
+    """Infers the sex of any number of samples from one dataset or platform."""
 
     def __init__(
         self,
-        build: Union[str, GenomeBuild],
+        build: str | GenomeBuild,
         platform: PlatformDefinition,
     ) -> None:
         self.config = InferenceConfig(build=GenomeBuild.parse(build), platform=platform)
@@ -543,7 +506,7 @@ class SexInferer:
         return SexInferenceAccumulator(self.config)
 
     def infer_from_records(
-        self, records: Iterable[Tuple[Union[str, int, Chromosome], int, bool]]
+        self, records: Iterable[tuple[str | int | Chromosome, int, bool]]
     ) -> InferenceResult:
         """Run inference on an iterable of `(chrom, pos, is_het)` triples."""
         acc = self.accumulator()
@@ -552,23 +515,17 @@ class SexInferer:
         return acc.finish()
 
     def infer_from_variants(self, variants: Iterable[VariantInfo]) -> InferenceResult:
-        acc = self.accumulator()
-        acc.add_variants(variants)
-        return acc.finish()
+        return self.accumulator().add_variants(variants).finish()
 
-    def infer_from_arrays(
-        self, chrom, pos, is_heterozygous
-    ) -> InferenceResult:
-        """Run inference on parallel arrays (numpy-accelerated)."""
-        acc = self.accumulator()
-        acc.add_batch(chrom, pos, is_heterozygous)
-        return acc.finish()
+    def infer_from_arrays(self, chrom, pos, is_heterozygous) -> InferenceResult:
+        """Run inference on parallel arrays, see `SexInferenceAccumulator.add_batch`."""
+        return self.accumulator().add_batch(chrom, pos, is_heterozygous).finish()
 
     def infer_from_vcf(
         self,
-        vcf_path: Union[str, os.PathLike],
+        vcf_path: str | os.PathLike,
         *,
-        sample: Optional[Union[str, int]] = None,
+        sample: str | int | None = None,
         chunk_size: int = 50_000,
     ) -> InferenceResult:
         """Infer from a single-sample VCF (.vcf or .vcf.gz).
@@ -585,9 +542,9 @@ class SexInferer:
 
     def infer_from_plink(
         self,
-        prefix: Union[str, os.PathLike],
+        prefix: str | os.PathLike,
         *,
-        sample: Union[str, int] = 0,
+        sample: str | int = 0,
     ) -> InferenceResult:
         """Infer from a PLINK 1.9 fileset (``<prefix>.bed/.bim/.fam``).
 
@@ -598,20 +555,20 @@ class SexInferer:
 
 
 def infer_from_records(
-    records: Iterable[Tuple[Union[str, int, Chromosome], int, bool]],
+    records: Iterable[tuple[str | int | Chromosome, int, bool]],
     *,
-    build: Union[str, GenomeBuild],
+    build: str | GenomeBuild,
     platform: PlatformDefinition,
 ) -> InferenceResult:
     return SexInferer(build, platform).infer_from_records(records)
 
 
 def infer_from_vcf(
-    vcf_path: Union[str, os.PathLike],
+    vcf_path: str | os.PathLike,
     *,
-    build: Union[str, GenomeBuild],
+    build: str | GenomeBuild,
     platform: PlatformDefinition,
-    sample: Optional[Union[str, int]] = None,
+    sample: str | int | None = None,
     chunk_size: int = 50_000,
 ) -> InferenceResult:
     return SexInferer(build, platform).infer_from_vcf(
@@ -620,72 +577,55 @@ def infer_from_vcf(
 
 
 def infer_from_plink(
-    prefix: Union[str, os.PathLike],
+    prefix: str | os.PathLike,
     *,
-    build: Union[str, GenomeBuild],
+    build: str | GenomeBuild,
     platform: PlatformDefinition,
-    sample: Union[str, int] = 0,
+    sample: str | int = 0,
 ) -> InferenceResult:
     return SexInferer(build, platform).infer_from_plink(prefix, sample=sample)
 
 
-def _open_text(path: Union[str, os.PathLike]):
+def _open_text(path: str | os.PathLike):
     p = Path(path)
     if p.suffix == ".gz":
         return gzip.open(p, "rt", encoding="utf-8", errors="replace")
-    return open(p, "r", encoding="utf-8", errors="replace")
+    return open(p, encoding="utf-8", errors="replace")
 
 
 def _count_platform(
-    sites: Iterable[Tuple[str, str]], build: Union[str, GenomeBuild]
+    sites: Iterable[tuple[str, str]], build: str | GenomeBuild
 ) -> PlatformDefinition:
     """Count autosomal and Y non-PAR sites among `(chromosome, position)` text pairs."""
     constants = AlgorithmConstants.from_build(build)
-    n_auto = 0
-    n_y_nonpar = 0
+    n_auto = n_y_nonpar = 0
     for chrom, pos in sites:
         code = _classify_chromosome_token(chrom)
-        if code == _CHROM_CODE_AUTO:
+        if code == _AUTOSOME:
             n_auto += 1
-        elif code == _CHROM_CODE_Y and constants.is_in_y_non_par(int(pos)):
+        elif code == _Y and constants.is_in_y_non_par(int(pos)):
             n_y_nonpar += 1
-    return PlatformDefinition(
-        n_attempted_autosomes=n_auto,
-        n_attempted_y_nonpar=n_y_nonpar,
-    )
+    return PlatformDefinition(n_auto, n_y_nonpar)
 
 
 def platform_from_bim(
-    bim_path: Union[str, os.PathLike],
+    bim_path: str | os.PathLike,
     *,
-    build: Union[str, GenomeBuild] = GenomeBuild.BUILD38,
+    build: str | GenomeBuild = GenomeBuild.BUILD38,
 ) -> PlatformDefinition:
-    """Scan a PLINK ``.bim`` and return a ready-to-use ``PlatformDefinition``.
+    """Count the sites on chromosomes 1-22, and on Y outside the PAR of ``build``, in a ``.bim``.
 
-    Counts every row whose chromosome column resolves to an autosome (1–22)
-    or to a Y non-PAR position. Anything else (X, Y PAR, M/MT, alt
-    contigs) is dropped. The variant set you stream into the matching
-    ``SexInferer`` must be derived from the same BIM — or at least share
-    the same per-chromosome locus density — otherwise the normalisation
-    is meaningless.
-
-    The ``build`` kwarg picks the PAR coordinates used to decide which Y
-    rows count as non-PAR; it should match the build of your data.
+    The samples have to come from the same set of sites.
     """
     return _count_platform(_read_bim(bim_path), build)
 
 
 def platform_from_vcf(
-    vcf_path: Union[str, os.PathLike],
+    vcf_path: str | os.PathLike,
     *,
-    build: Union[str, GenomeBuild] = GenomeBuild.BUILD38,
+    build: str | GenomeBuild = GenomeBuild.BUILD38,
 ) -> PlatformDefinition:
-    """Same idea as ``platform_from_bim`` but for a VCF / VCF.gz.
-
-    Useful when your data is delivered as VCF and you don't have a BIM
-    alongside. Reads only the first two columns of each record, so the
-    cost is comparable to ``wc -l`` on the file.
-    """
+    """``platform_from_bim`` for a ``.vcf`` or ``.vcf.gz``."""
     with _open_text(vcf_path) as f:
         rows = (line.split("\t", 2) for line in f if not line.startswith("#"))
         return _count_platform(
@@ -694,10 +634,10 @@ def platform_from_vcf(
 
 
 def _vcf_calls(
-    lines: Iterable[str], vcf_path: Union[str, os.PathLike], sample: Optional[Union[str, int]]
-) -> Iterator[Tuple[str, int, bool]]:
+    lines: Iterable[str], vcf_path: str | os.PathLike, sample: str | int | None
+) -> Iterator[tuple[str, int, bool]]:
     """Yield `(chromosome, position, is_het)` of every record where the sample has a genotype."""
-    column: Optional[int] = None
+    column: int | None = None
     for line in lines:
         if line.startswith("##"):
             continue
@@ -720,7 +660,7 @@ def _vcf_calls(
 
 
 def _sample_index(
-    samples: list, vcf_path: Union[str, os.PathLike], sample: Optional[Union[str, int]]
+    samples: list, vcf_path: str | os.PathLike, sample: str | int | None
 ) -> int:
     if not samples:
         raise ValueError(f"{vcf_path}: VCF has no sample columns; cannot infer genotypes.")
@@ -745,7 +685,7 @@ def _sample_index(
     return samples.index(sample)
 
 
-def _parse_gt_is_het(gt: str) -> Optional[bool]:
+def _parse_gt_is_het(gt: str) -> bool | None:
     """Parse a VCF GT field. Returns None unless every allele is called."""
     # VCF 4.4 allows a phasing separator in front as well.
     alleles = gt.replace("|", "/").lstrip("/").split("/")
@@ -754,13 +694,13 @@ def _parse_gt_is_het(gt: str) -> Optional[bool]:
     return len(set(alleles)) > 1
 
 
-def _read_bim(bim_path: Union[str, os.PathLike]) -> Iterator[Tuple[str, str]]:
+def _read_bim(bim_path: str | os.PathLike) -> Iterator[tuple[str, str]]:
     """Yield the chromosome and position of every variant, one per row of the .bed.
 
     A malformed row is an error: skipping it would pair every later variant
     with its neighbour's genotype.
     """
-    with open(bim_path, "r") as f:
+    with open(bim_path) as f:
         for number, line in enumerate(f, start=1):
             if not line.strip():
                 continue
@@ -770,7 +710,7 @@ def _read_bim(bim_path: Union[str, os.PathLike]) -> Iterator[Tuple[str, str]]:
             yield fields[0], fields[3]
 
 
-def _read_plink(prefix: Union[str, os.PathLike], sample: Union[str, int]) -> tuple:
+def _read_plink(prefix: str | os.PathLike, sample: str | int) -> tuple:
     """The chromosomes, positions and heterozygosity of the sample's called variants."""
     base = Path(prefix)
     if base.suffix in {".bed", ".bim", ".fam"} and not Path(f"{base}.bed").exists():
@@ -780,7 +720,7 @@ def _read_plink(prefix: Union[str, os.PathLike], sample: Union[str, int]) -> tup
         if not p.exists():
             raise FileNotFoundError(p)
 
-    with open(fam, "r") as f:
+    with open(fam) as f:
         fam_rows = [line.split() for line in f if line.strip()]
     n_samples = len(fam_rows)
     if isinstance(sample, int):

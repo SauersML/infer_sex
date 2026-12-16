@@ -1,130 +1,51 @@
 # infer_sex (Python)
 
-Pythonic port of [`SauersML/infer_sex`](https://github.com/SauersML/infer_sex).
-Counts heterozygous calls per chromosome region and applies a linear
-decision boundary on `(x_autosome_het_ratio, y_genome_density)` to call
-genetic sex. The algorithm + every numeric constant are kept byte-
-identical to the Rust crate.
-
-```python
-from infer_sex import SexInferer, platform_from_bim
-
-inferer = SexInferer(
-    build="hg38",
-    platform=platform_from_bim("/data/cohort.bim", build="hg38"),
-)
-
-# Pick your input — they're all type-checked and return the same shape:
-result = inferer.infer_from_vcf("/data/sample.vcf.gz")
-# or  inferer.infer_from_plink("/data/cohort")
-# or  inferer.infer_from_records([("X", 100_000_000, True), ...])
-# or  inferer.infer_from_arrays(chrom_codes, positions, is_het)
-
-print(result.final_call)   # InferredSex.MALE / .FEMALE / .INDETERMINATE
-print(result.report.composite_sex_index)
-```
-
-## Install
+Infers genetic sex from variant calls. This is a port of the Rust crate [`infer_sex`](https://github.com/SauersML/infer_sex) with the same coordinates, constants and rule, so the same variants give the same call. The [rule](https://github.com/SauersML/infer_sex#algorithm) and what it was tested on are described there.
 
 ```bash
 pip install infer_sex
 ```
 
-Pure Python + numpy. No Rust toolchain required.
-
-## Platform definitions
-
-The algorithm normalises observed counts by the *attempted* counts on
-the platform — pass them in via `PlatformDefinition`. Two helpers
-compute them for you in one call:
+It needs only numpy.
 
 ```python
-from infer_sex import platform_from_bim, platform_from_vcf
+from infer_sex import SexInferer, platform_from_bim
 
-platform = platform_from_bim("/data/cohort.bim", build="hg38")
-platform = platform_from_vcf("/data/cohort.vcf.gz", build="hg38")
+inferer = SexInferer("hg38", platform_from_bim("cohort.bim", build="hg38"))
+result = inferer.infer_from_plink("cohort", sample="NA12878")
+
+result.final_call                   # InferredSex.MALE, .FEMALE or .INDETERMINATE
+result.is_female                    # also .is_male and .is_indeterminate
+result.report.y_genome_density      # None if it cannot be computed
+result.report.x_autosome_het_ratio
+result.report.x_copies              # 1, 2 or None
+result.report.has_y                 # True, False or None
+result.report.as_dict()             # these and the counts behind them
 ```
 
-These walk the file once, counting autosomal rows and Y-non-PAR rows.
-Everything else (X, Y-PAR, MT, alt contigs) is ignored — exactly the
-locus set the inference algorithm uses for normalisation. PLINK's
-numeric codes work everywhere: 23 and 25 are X, 24 is Y, 26 is MT.
+## Platform
 
-If you already know the counts (e.g. from a manifest), construct
-`PlatformDefinition` directly:
-
-```python
-from infer_sex import PlatformDefinition
-
-platform = PlatformDefinition(
-    n_attempted_autosomes=2_000,
-    n_attempted_y_nonpar=1_000,
-)
-```
-
-## Shortcuts: pass what you already know
-
-`infer_sex` never touches the network. Skip build detection by passing
-`build=` directly.
+The rule needs to know how many sites were tried, called or not: those on chromosomes 1 to 22, and those on Y outside the pseudoautosomal regions. `platform_from_bim(path, build=...)` and `platform_from_vcf(path, build=...)` count them in a file; with known counts, use `PlatformDefinition(n_attempted_autosomes=..., n_attempted_y_nonpar=...)`. The samples have to come from the same set of sites.
 
 ## Inputs
 
-* `infer_from_vcf(path)` — `.vcf` / `.vcf.gz`. Multi-sample files
-  default to the first column with a `UserWarning`; pass `sample=` to
-  pick by ID (str) or 0-based index (int).
-* `infer_from_plink(prefix)` — variant-major `.bed/.bim/.fam`. Pass
-  `sample=` to pick a specific row of the FAM (string IID/FID or 0-based
-  index). Reads via `np.memmap`; biobank-scale `.bed`s are fine.
-* `infer_from_records(iterable)` — accepts `(chrom, pos, is_het)`
-  triples. Useful when reading from a custom source.
-* `infer_from_arrays(chrom, pos, is_het)` — parallel numpy arrays;
-  ~10× faster than `infer_from_records` for the same data.
+* `infer_from_plink(prefix, sample=0)` reads a variant-major `.bed/.bim/.fam`. `sample` is an IID, a FID or a row number from 0. Only the sample's genotypes are read, so a very large `.bed` is no problem.
+* `infer_from_vcf(path, sample=None)` reads a `.vcf` or `.vcf.gz`. `sample` is a name or a column number from 0; without it the first sample is used, with a warning if there are more.
+* `infer_from_arrays(chrom, pos, is_het)` takes parallel arrays. `chrom` holds names, or the codes 0 for an autosome, 1 for X and 2 for Y.
+* `infer_from_records(records)` takes `(chrom, pos, is_het)` triples; for many variants the arrays are much faster.
 
-Missing genotypes (`./.` in VCF, `0b01` in PLINK) are dropped — they
-don't count toward the denominator, matching the Rust crate.
+Leave out missing genotypes; the two file readers do so themselves. Names may be `X` or `chrX`, or PLINK's numbers: 23 and 25 are X, 24 is Y and 26 is mitochondrial. Records on other contigs are ignored, except that `infer_from_records` rejects a contig it does not know.
 
-## Streaming API
-
-`SexInferenceAccumulator` is the streaming primitive:
+For data that arrives in pieces, fill an accumulator:
 
 ```python
 acc = inferer.accumulator()
-for chrom, pos, is_het in my_stream:
-    acc.add(chrom, pos, is_het)
-# bulk path:
-acc.add_batch(chrom_array, pos_array, is_het_array)
-# any time:
-print(acc.snapshot())       # raw counts, no classification
-result = acc.finish()        # full inference; does not consume the accumulator
-```
-
-## Results
-
-```python
-result.final_call           # InferredSex enum
-result.is_male / .is_female / .is_indeterminate
-result.report.y_genome_density          # Optional[float]
-result.report.x_autosome_het_ratio      # Optional[float]
-result.report.x_copies                  # 1, 2 or None
-result.report.has_y                     # Optional[bool]
-result.report.composite_sex_index       # Optional[float]
-result.report.auto_valid_count          # int (and many more counts)
-result.report.as_dict()                  # plain dict, JSON-ready
+acc.add("X", 100_000_000, True)     # one variant
+acc.add_batch(chrom, pos, is_het)   # arrays
+acc.snapshot()                      # the counts so far
+result = acc.finish()               # the call; more variants may follow
 ```
 
 ## Errors
 
-* `InvalidPlatformCounts` — the `PlatformDefinition` is unusable
-  (e.g. zero autosomes).
-* `ObservedExceedsAttempted` — more observations than the platform
-  claims (your platform definition doesn't match the input stream).
-
-Both subclass `InferenceError`.
-
-## Cross-language guarantee
-
-Every PAR/non-PAR coordinate, the `1e-9` epsilon, and the rule for the
-call (see the README at the top of this repo) are kept byte-identical to `src/lib.rs` in this
-same repo. Calls match across languages — feed the same variant stream
-to the Rust accumulator and the Python `SexInferer` and you get the
-same `InferredSex`.
+`InvalidPlatformCounts` means that the platform has no autosomal sites, and `ObservedExceedsAttempted` that more variants came in than the platform has sites. Both are an `InferenceError`.

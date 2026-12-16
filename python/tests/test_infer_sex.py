@@ -223,8 +223,8 @@ def test_add_batch_accepts_string_chromosomes():
     het = np.array([False, True, False, False, False, False, True])
     acc.add_batch(chrom, pos, het)
     snap = acc.snapshot()
-    # MT and 22 → autosome; GL000001.1 → ignored.
-    assert snap.auto_valid_count == 4
+    # MT and GL000001.1 are ignored, as `platform_from_bim` and `platform_from_vcf` ignore them.
+    assert snap.auto_valid_count == 2
     assert snap.x_non_par_valid_count == 1
     assert snap.y_non_par_valid_count == 1
 
@@ -582,3 +582,78 @@ def test_inference_result_helpers():
         r = InferenceResult(final_call=sex, report=rep)
         for attr in attrs:
             assert getattr(r, attr) is True
+
+
+def test_every_path_reads_plink_chromosome_codes():
+    chroms = ["1", "23", "24", "25", "26", "chrM"]
+    positions = [1_000_000, X_NON_PAR_POS, Y_NON_PAR_POS, X_PAR_POS, 100, 100]
+    hets = [False, True, False, True, True, True]
+    batch = SexInferenceAccumulator(cfg38()).add_batch(chroms, positions, hets)
+    stream = SexInferenceAccumulator(cfg38())
+    for row in zip(chroms, positions, hets):
+        stream.add(*row)
+    assert batch.snapshot() == stream.snapshot()
+    assert batch.snapshot() == EvidenceReport(
+        auto_valid_count=1,
+        x_non_par_valid_count=1,
+        x_non_par_het_count=1,
+        x_par_valid_count=1,
+        x_par_het_count=1,
+        y_non_par_valid_count=1,
+    )
+
+
+def test_add_rejects_an_unknown_contig():
+    with pytest.raises(ValueError, match="GL000001.1"):
+        SexInferenceAccumulator(cfg38()).add("GL000001.1", 100, False)
+
+
+@pytest.mark.parametrize("x, y", [("X", "Y"), ("23", "24")])
+def test_plink_fileset_with_its_own_platform(tmp_path, x, y):
+    """A male and a female from one fileset, in both of PLINK's chromosome spellings."""
+    prefix = tmp_path / "ds"
+    variants = [("1", 1_000_000 + i, 2 * (i % 2), 2 * (i % 2)) for i in range(400)]
+    variants += [(x, X_NON_PAR_POS + i, 0, 2 * (i % 2)) for i in range(200)]
+    variants += [(y, Y_NON_PAR_POS + i, 0, 1) for i in range(100)]
+    # Every autosomal site is called, so counting MT as one would exceed the platform.
+    variants += [("26", 100 + i, 0, 0) for i in range(10)]
+    _write_plink(prefix, variants, samples=["M", "F"])
+    platform = platform_from_bim(tmp_path / "ds.bim", build="hg38")
+    assert platform == PlatformDefinition(n_attempted_autosomes=400, n_attempted_y_nonpar=100)
+    assert infer_from_plink(prefix, build="hg38", platform=platform, sample="M").is_male
+    assert infer_from_plink(prefix, build="hg38", platform=platform, sample="F").is_female
+
+
+def test_plink_files_that_do_not_belong_together_are_rejected(tmp_path):
+    prefix = tmp_path / "ds"
+    _write_plink(prefix, [("1", 100 + i, 0, 2) for i in range(4)], samples=["A", "B"])
+    platform = PlatformDefinition(n_attempted_autosomes=10, n_attempted_y_nonpar=10)
+    bim = tmp_path / "ds.bim"
+    rows = bim.read_text().splitlines(keepends=True)
+
+    bim.write_text("".join(rows[:3]))
+    with pytest.raises(ValueError, match="does not match its .bim and .fam"):
+        infer_from_plink(prefix, build="hg38", platform=platform)
+
+    bim.write_text("".join([rows[0], "1\trs1\n", *rows[2:]]))
+    with pytest.raises(ValueError, match="line 2 is not a .bim row"):
+        infer_from_plink(prefix, build="hg38", platform=platform)
+
+
+def test_vcf_4_4_genotypes_with_a_leading_separator_are_read(tmp_path):
+    vcf = tmp_path / "sample.vcf"
+    _make_vcf(
+        vcf,
+        [
+            "1\t100\t.\tA\tG\t.\t.\t.\tGT\t/0/1",
+            "1\t101\t.\tA\tG\t.\t.\t.\tGT\t|1|1",
+            f"Y\t{Y_NON_PAR_POS}\t.\tA\tG\t.\t.\t.\tGT\t|1",
+        ],
+    )
+    report = infer_from_vcf(
+        vcf,
+        build="hg38",
+        platform=PlatformDefinition(n_attempted_autosomes=10, n_attempted_y_nonpar=10),
+    ).report
+    assert (report.auto_valid_count, report.auto_het_count) == (2, 1)
+    assert report.y_non_par_valid_count == 1

@@ -97,6 +97,8 @@ class Chromosome(str, Enum):
 _CHROM_CODE_AUTO = 0
 _CHROM_CODE_X = 1
 _CHROM_CODE_Y = 2
+_CHROM_CODE_IGNORED = -1
+
 
 class InferredSex(str, Enum):
     """Final classification produced by `SexInferenceAccumulator.finish`."""
@@ -294,55 +296,50 @@ def _coerce_chromosome(value) -> Chromosome:
         raise ValueError(
             f"chromosome code {value!r} is not one of 0 (autosome), 1 (X), 2 (Y)"
         )
-    s = str(value).strip()
-    if s.lower().startswith("chr"):
-        s = s[3:]
-    s_upper = s.upper()
-    if s_upper == "X":
-        return Chromosome.X
-    if s_upper == "Y":
-        return Chromosome.Y
-    if s_upper in {"M", "MT", "MITO", "CHRM"}:
-        # Mitochondrial isn't used by the algorithm; map to autosome so it's
-        # counted as a "valid" callability sample. Callers who care should
-        # filter MT upstream.
-        return Chromosome.AUTOSOME
-    if s_upper.isdigit():
-        n = int(s_upper)
-        if 1 <= n <= 22:
-            return Chromosome.AUTOSOME
-    raise ValueError(f"Cannot interpret {value!r} as a chromosome.")
+    code = _classify_chromosome_token(value)
+    if code == _CHROM_CODE_IGNORED:
+        raise ValueError(f"{value!r} is not an autosome, X or Y.")
+    return _CODE_TO_CHROMOSOME[code]
 
 
-_ENUM_TO_CODE = {
-    "AUTOSOME": _CHROM_CODE_AUTO,
-    "X": _CHROM_CODE_X,
-    "Y": _CHROM_CODE_Y,
+_CODE_TO_CHROMOSOME = {
+    _CHROM_CODE_AUTO: Chromosome.AUTOSOME,
+    _CHROM_CODE_X: Chromosome.X,
+    _CHROM_CODE_Y: Chromosome.Y,
 }
+
+# PLINK writes the sex chromosomes and mitochondrion as 23 to 26 unless told otherwise. Its 25,
+# also written XY, is the pseudoautosomal region, given in X coordinates.
+_NAME_TO_CODE = {
+    "AUTOSOME": _CHROM_CODE_AUTO,
+    **{str(n): _CHROM_CODE_AUTO for n in range(1, 23)},
+    "X": _CHROM_CODE_X,
+    "23": _CHROM_CODE_X,
+    "25": _CHROM_CODE_X,
+    "XY": _CHROM_CODE_X,
+    "Y": _CHROM_CODE_Y,
+    "24": _CHROM_CODE_Y,
+}
+_MITOCHONDRIAL_NAMES = {"M", "MT", "MITO", "26"}
+
+
+def _chromosome_name(raw) -> str:
+    name = raw.name if isinstance(raw, Chromosome) else str(raw).strip().upper()
+    return name[3:] if name.startswith("CHR") else name
 
 
 def _classify_chromosome_token(raw) -> int:
-    if isinstance(raw, Chromosome):
-        return _ENUM_TO_CODE[raw.name]
-    s = str(raw).strip()
-    if s.lower().startswith("chr"):
-        s = s[3:]
-    u = s.upper()
-    if u in _ENUM_TO_CODE:
-        return _ENUM_TO_CODE[u]
-    if u in ("M", "MT", "MITO"):
-        return _CHROM_CODE_AUTO
-    if u.isdigit() and 1 <= int(u) <= 22:
-        return _CHROM_CODE_AUTO
-    return -1
+    """Code of a chromosome in any common spelling; every contig but 1-22, X and Y is ignored."""
+    return _NAME_TO_CODE.get(_chromosome_name(raw), _CHROM_CODE_IGNORED)
 
 
 def _chromosome_codes_from_strings(values: Sequence) -> np.ndarray:
     """Vectorise common chromosome string formats to internal codes.
 
     Accepts the full ``Chromosome`` enum, its string values, plain
-    "chrN" / "N" labels, and "M"/"MT" (mapped to autosome). Anything
-    else is encoded as ``-1`` and silently dropped at accumulation time.
+    "chrN" / "N" labels, and PLINK's 23-25. Anything else, the
+    mitochondrion included, is encoded as ``-1`` and silently dropped at
+    accumulation time.
 
     For VCF / PLINK chunks where the same chromosome string repeats
     thousands of times, we cache the per-token classification inside one
@@ -396,7 +393,13 @@ class SexInferenceAccumulator:
     # ------------------------------------------------------------------
 
     def add(self, chrom, pos: int, is_heterozygous: bool) -> "SexInferenceAccumulator":
-        """Add one observation. Returns self for chaining."""
+        """Add one observation. Returns self for chaining.
+
+        Mitochondrial observations are ignored: the platform counts leave them
+        out too. A contig that is not 1-22, X, Y or MT raises `ValueError`.
+        """
+        if isinstance(chrom, str) and _chromosome_name(chrom) in _MITOCHONDRIAL_NAMES:
+            return self
         chrom_obj = _coerce_chromosome(chrom)
         pos_int = int(pos)
         het = 1 if is_heterozygous else 0
@@ -434,12 +437,11 @@ class SexInferenceAccumulator:
 
         ``chrom`` may be:
           * an int array using codes 0=autosome, 1=X, 2=Y (-1 = ignore), or
-          * an array/sequence of strings ('1'..'22', 'X', 'Y', 'chrX', ...).
+          * an array/sequence of strings ('1'..'22', 'X', 'Y', 'chrX', PLINK's '23', ...).
 
         ``pos`` and ``is_heterozygous`` must be array-likes of the same
-        length. Unknown chromosome labels are silently skipped (consistent
-        with the Rust crate, which simply ignores anything that isn't an
-        autosome, X, or Y).
+        length. Chromosome labels other than 1-22, X and Y are silently
+        skipped, as they are when counting the platform.
         """
         pos = np.asarray(pos, dtype=np.int64)
         het = np.asarray(is_heterozygous, dtype=bool)
@@ -720,6 +722,25 @@ def _open_text(path: Union[str, os.PathLike]) -> io.TextIOBase:
 # ---------------------------------------------------------------------------
 
 
+def _count_platform(
+    sites: Iterable[Tuple[str, str]], build: Union[str, GenomeBuild]
+) -> PlatformDefinition:
+    """Count autosomal and Y non-PAR sites among `(chromosome, position)` text pairs."""
+    constants = AlgorithmConstants.from_build(build)
+    n_auto = 0
+    n_y_nonpar = 0
+    for chrom, pos in sites:
+        code = _classify_chromosome_token(chrom)
+        if code == _CHROM_CODE_AUTO:
+            n_auto += 1
+        elif code == _CHROM_CODE_Y and constants.is_in_y_non_par(int(pos)):
+            n_y_nonpar += 1
+    return PlatformDefinition(
+        n_attempted_autosomes=n_auto,
+        n_attempted_y_nonpar=n_y_nonpar,
+    )
+
+
 def platform_from_bim(
     bim_path: Union[str, os.PathLike],
     *,
@@ -737,34 +758,7 @@ def platform_from_bim(
     The ``build`` kwarg picks the PAR coordinates used to decide which Y
     rows count as non-PAR; it should match the build of your data.
     """
-    constants = AlgorithmConstants.from_build(build)
-    n_auto = 0
-    n_y_nonpar = 0
-    with open(bim_path, "r") as f:
-        for line in f:
-            if not line.strip() or line.startswith("#"):
-                continue
-            parts = line.split()
-            if len(parts) < 4:
-                continue
-            chrom = parts[0]
-            try:
-                pos = int(parts[3])
-            except ValueError:
-                continue
-            # Strip optional leading "chr".
-            if chrom.lower().startswith("chr"):
-                chrom = chrom[3:]
-            u = chrom.upper()
-            if u.isdigit() and 1 <= int(u) <= 22:
-                n_auto += 1
-            elif u == "Y" and constants.is_in_y_non_par(pos):
-                n_y_nonpar += 1
-            # Everything else (X, Y-PAR, M/MT, alt contigs) is not counted.
-    return PlatformDefinition(
-        n_attempted_autosomes=n_auto,
-        n_attempted_y_nonpar=n_y_nonpar,
-    )
+    return _count_platform(_read_bim(bim_path), build)
 
 
 def platform_from_vcf(
@@ -778,36 +772,11 @@ def platform_from_vcf(
     alongside. Reads only the first two columns of each record, so the
     cost is comparable to ``wc -l`` on the file.
     """
-    constants = AlgorithmConstants.from_build(build)
-    n_auto = 0
-    n_y_nonpar = 0
     with _open_text(vcf_path) as f:
-        for raw in f:
-            if not raw or raw.startswith("#"):
-                continue
-            tab = raw.find("\t")
-            if tab < 0:
-                continue
-            chrom = raw[:tab]
-            rest = raw[tab + 1:]
-            tab2 = rest.find("\t")
-            if tab2 < 0:
-                continue
-            try:
-                pos = int(rest[:tab2])
-            except ValueError:
-                continue
-            if chrom.lower().startswith("chr"):
-                chrom = chrom[3:]
-            u = chrom.upper()
-            if u.isdigit() and 1 <= int(u) <= 22:
-                n_auto += 1
-            elif u == "Y" and constants.is_in_y_non_par(pos):
-                n_y_nonpar += 1
-    return PlatformDefinition(
-        n_attempted_autosomes=n_auto,
-        n_attempted_y_nonpar=n_y_nonpar,
-    )
+        rows = (line.split("\t", 2) for line in f if not line.startswith("#"))
+        return _count_platform(
+            ((row[0], row[1]) for row in rows if len(row) == 3 and row[1].isdigit()), build
+        )
 
 
 def _stream_vcf(
@@ -923,8 +892,8 @@ def _parse_gt_is_het(gt: str) -> Optional[bool]:
     """Parse a VCF GT field. Returns None for missing, else bool het."""
     if not gt or gt in (".", "./.", ".|."):
         return None
-    # Split on either phased or unphased separators.
-    parts = gt.replace("|", "/").split("/")
+    # Split on either phased or unphased separators. VCF 4.4 allows one in front as well.
+    parts = gt.replace("|", "/").lstrip("/").split("/")
     alleles = []
     for p in parts:
         if p == ".":
@@ -941,6 +910,22 @@ def _parse_gt_is_het(gt: str) -> Optional[bool]:
 # ---------------------------------------------------------------------------
 # PLINK streaming
 # ---------------------------------------------------------------------------
+
+
+def _read_bim(bim_path: Union[str, os.PathLike]) -> Iterator[Tuple[str, str]]:
+    """Yield the chromosome and position of every variant, one per row of the .bed.
+
+    A malformed row is an error: skipping it would pair every later variant
+    with its neighbour's genotype.
+    """
+    with open(bim_path, "r") as f:
+        for number, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            fields = line.split()
+            if len(fields) < 4 or not fields[3].lstrip("-").isdigit():
+                raise ValueError(f"{bim_path}: line {number} is not a .bim row: {line.rstrip()!r}")
+            yield fields[0], fields[3]
 
 
 def _stream_plink(
@@ -983,13 +968,9 @@ def _stream_plink(
     # Parse BIM positions.
     bim_chrom: list = []
     bim_pos: list = []
-    with open(bim, "r") as f:
-        for line in f:
-            parts = line.rstrip("\n").split()
-            if len(parts) < 4:
-                continue
-            bim_chrom.append(parts[0])
-            bim_pos.append(int(parts[3]))
+    for chrom, pos in _read_bim(bim):
+        bim_chrom.append(chrom)
+        bim_pos.append(int(pos))
     n_variants = len(bim_chrom)
     if n_variants == 0:
         return
@@ -1016,6 +997,11 @@ def _stream_plink(
             raise ValueError(
                 f"{bed}: truncated for {n_variants} variants × {bytes_per_variant} bytes "
                 f"(expected {expected_size}, got {file_size})"
+            )
+        if file_size > expected_size:
+            raise ValueError(
+                f"{bed}: does not match its .bim and .fam: {n_variants} variants and "
+                f"{n_samples} samples need {expected_size} bytes, got {file_size}"
             )
 
     arr = np.memmap(str(bed), dtype=np.uint8, mode="r")

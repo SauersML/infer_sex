@@ -47,7 +47,8 @@ platform = platform_from_vcf("/data/cohort.vcf.gz", build="hg38")
 
 These walk the file once, counting autosomal rows and Y-non-PAR rows.
 Everything else (X, Y-PAR, MT, alt contigs) is ignored — exactly the
-locus set the inference algorithm uses for normalisation.
+locus set the inference algorithm uses for normalisation. PLINK's
+numeric codes work everywhere: 23 and 25 are X, 24 is Y, 26 is MT.
 
 If you already know the counts (e.g. from a manifest), construct
 `PlatformDefinition` directly:

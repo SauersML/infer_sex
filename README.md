@@ -3,7 +3,7 @@ A high-performance, zero-dependency Rust library for classifying samples based o
 
 ## About
 
-This library uses a multi-pronged algorithm based on chromosome biology. It operates on an iterator of `VariantInfo` structs in a single pass, ensuring minimal memory usage and high throughput.
+It operates on an iterator of `VariantInfo` structs in a single pass, ensuring minimal memory usage and high throughput.
 
 The core of the library is the `SexInferenceAccumulator`, a state machine that you feed variant data into to receive a classification and a detailed evidence report.
 
@@ -11,7 +11,7 @@ The core of the library is the `SexInferenceAccumulator`, a state machine that y
 
 *   **Performant:** Zero-dependency and processes variants in a single stream.
 *   **Memory Efficient:** State machine design uses constant memory.
-*   **Transparent:** The final call is accompanied by a detailed `EvidenceReport` showing the result of each internal check.
+*   **Transparent:** The final call is accompanied by a detailed `EvidenceReport` with the counts and ratios behind it.
 *   **Simple API:** A straightforward, builder-like pattern for processing data.
 *   **Robust:** Supports both GRCh37/hg19 and GRCh38/hg38 genome builds.
 
@@ -31,19 +31,25 @@ The primary workflow involves creating a `SexInferenceAccumulator`, processing `
 
 ## Algorithm
 
-The final classification is determined by a voting system based on four biological checks.
+Two measurements decide the call. Both are relative to the sample's own autosomes, so call rate and platform density cancel out.
 
-1.  **X Chromosome Heterozygosity:** Compares the ratio of heterozygous to total variants on chromosome X against a threshold. A high ratio suggests one outcome, a low ratio suggests the other.
-2.  **Y Chromosome Presence:** Evaluates the ratio of variants in the non-pseudoautosomal region (non-PAR) to the pseudoautosomal region (PAR) of chromosome Y. A high proportion of non-PAR variants provides strong evidence for one classification.
-3.  **SRY Presence:** Checks for any variants within the SRY. The presence of such variants is a strong indicator for a specific outcome.
-4.  **PAR vs. Non-PAR X Heterozygosity:** Compares the heterozygosity rate within the X-PAR to the rate in the X-non-PAR. A significantly higher rate in the PAR is a key indicator. Zero heterozygosity in the non-PAR region is also a special case providing strong evidence.
+1.  **Y density:** the share of attempted Y loci outside the pseudoautosomal regions (PAR) that were called, divided by the same share for the autosomes. Near 0 without a Y chromosome.
+2.  **X heterozygosity ratio:** the heterozygosity of X outside the PAR, divided by that of the autosomes. Near 0 with a single X chromosome.
 
-This algorithm has been validated on real-world microarray data.
+The call is `Male` when
+
+```text
+y_density > 0.3566 * x_ratio + 0.2738
+```
+
+and `Female` otherwise. `DecisionThresholds` replaces the slope and intercept. The call is `Indeterminate` when nothing on X or Y was observed.
+
+Variants in the PAR, and on contigs other than 1-22, X and Y, enter neither measurement. The number of attempted loci has to come from the same set of sites as the variants: with a VCF that lists only a sample's variants, every listed Y site is a called one, and the Y density says nothing.
 
 ## API Overview
 
-*   `InferenceConfig`: Specifies the genome build (`Build37` or `Build38`).
+*   `InferenceConfig`: The genome build (`Build37` or `Build38`), the attempted locus counts, and optional thresholds.
 *   `VariantInfo`: The input struct representing a single variant's chromosome, position, and heterozygosity.
 *   `SexInferenceAccumulator`: The main state machine that consumes `VariantInfo` structs.
 *   `InferenceResult`: The final output, containing the `final_call` (`InferredSex`) and the `report`. The call may be `Indeterminate` when no sex-chromosome evidence is observed.
-*   `EvidenceReport`: A breakdown of the results and vote from each of the internal checks.
+*   `EvidenceReport`: The Y density, the X heterozygosity ratio, and the counts they come from.

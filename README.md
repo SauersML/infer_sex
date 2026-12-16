@@ -44,6 +44,8 @@ y_density > 0.3566 * x_ratio + 0.2738
 
 and `Female` otherwise. `DecisionThresholds` replaces the slope and intercept. The call is `Indeterminate` when nothing on X or Y was observed.
 
+Without attempted Y loci there is no Y density, and a missing Y cannot be told from an untested one. The call is then `Female` if the X ratio is at least 0.4, and `Indeterminate` otherwise.
+
 Variants in the PAR, and on contigs other than 1-22, X and Y, enter neither measurement. The number of attempted loci has to come from the same set of sites as the variants: with a VCF that lists only a sample's variants, every listed Y site is a called one, and the Y density says nothing.
 
 ## API Overview
@@ -51,5 +53,5 @@ Variants in the PAR, and on contigs other than 1-22, X and Y, enter neither meas
 *   `InferenceConfig`: The genome build (`Build37` or `Build38`), the attempted locus counts, and optional thresholds.
 *   `VariantInfo`: The input struct representing a single variant's chromosome, position, and heterozygosity.
 *   `SexInferenceAccumulator`: The main state machine that consumes `VariantInfo` structs.
-*   `InferenceResult`: The final output, containing the `final_call` (`InferredSex`) and the `report`. The call may be `Indeterminate` when no sex-chromosome evidence is observed.
+*   `InferenceResult`: The final output, containing the `final_call` (`InferredSex`) and the `report`. The call may be `Indeterminate`, see above.
 *   `EvidenceReport`: The Y density, the X heterozygosity ratio, and the counts they come from.

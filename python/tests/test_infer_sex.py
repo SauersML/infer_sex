@@ -146,6 +146,20 @@ def test_indeterminate_when_only_autosomes_seen():
     assert result.final_call is InferredSex.INDETERMINATE
 
 
+@pytest.mark.parametrize(
+    "x_is_het, call", [(True, InferredSex.FEMALE), (False, InferredSex.INDETERMINATE)]
+)
+def test_without_y_loci_only_a_diploid_x_decides(x_is_het, call):
+    acc = SexInferenceAccumulator(cfg38(n_attempted_y_nonpar=0))
+    for i in range(500):
+        acc.add(Chromosome.AUTOSOME, 1_000_000 + i, i % 2 == 0)
+    for i in range(200):
+        acc.add(Chromosome.X, X_NON_PAR_POS + i, x_is_het)
+    result = acc.finish()
+    assert result.report.y_genome_density is None
+    assert result.final_call is call
+
+
 def test_metrics_are_invariant_to_uniform_scaling():
     """If autosomes and Y non-PAR scale identically, y_genome_density is stable."""
 

@@ -44,8 +44,8 @@
 //! ```
 //!
 //! The library returns `InferredSex::Male`, `InferredSex::Female`, or
-//! `InferredSex::Indeterminate` when no sex-chromosome evidence is observed. If
-//! you do not supply [`DecisionThresholds`], a built-in default heuristic is
+//! `InferredSex::Indeterminate` when no sex-chromosome evidence is observed, or
+//! when the platform has no Y loci and X does not look diploid. If you do not supply [`DecisionThresholds`], a built-in default heuristic is
 //! used to derive the call while still exposing the underlying metrics for
 //! custom downstream logic.
 //!
@@ -416,12 +416,22 @@ impl SexInferenceAccumulator {
     }
 }
 
+/// X-to-autosome heterozygosity ratio from which X is visibly diploid. Used only when there is no
+/// Y evidence to weigh it against.
+const DIPLOID_X_HET_RATIO: f64 = 0.4;
+
 fn classify_sex(
     y_density: Option<f64>,
     x_auto_ratio: Option<f64>,
     thresholds: DecisionThresholds,
 ) -> InferredSex {
-    let y = y_density.unwrap_or(0.0);
+    let Some(y) = y_density else {
+        // No Y locus was looked at, which is not the same as Y being absent.
+        return match x_auto_ratio {
+            Some(x) if x >= DIPLOID_X_HET_RATIO => InferredSex::Female,
+            _ => InferredSex::Indeterminate,
+        };
+    };
     let x = x_auto_ratio.unwrap_or(0.0);
     let calculated_threshold = (thresholds.slope * x) + thresholds.intercept;
 
@@ -678,6 +688,27 @@ mod tests {
         assert!(report.y_genome_density.is_none());
         assert!(report.x_autosome_het_ratio.unwrap() > 0.5);
         assert_eq!(result.final_call, InferredSex::Female);
+    }
+
+    #[test]
+    fn a_haploid_x_without_y_loci_is_indeterminate() {
+        let mut config = config38();
+        config.platform.n_attempted_y_nonpar = 0;
+        let mut acc = SexInferenceAccumulator::new(config);
+        for i in 0..500 {
+            acc.process_variant(&gen_variant(
+                Chromosome::Autosome,
+                1_000_000 + i,
+                i % 2 == 0,
+            ));
+        }
+        for i in 0..200 {
+            acc.process_variant(&gen_variant(Chromosome::X, 10_000_000 + i, false));
+        }
+
+        let result = acc.finish().unwrap();
+        assert_eq!(result.report.y_genome_density, None);
+        assert_eq!(result.final_call, InferredSex::Indeterminate);
     }
 
     #[test]

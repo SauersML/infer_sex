@@ -47,6 +47,8 @@ _PAR_COORDS = {
 _EPSILON = 1e-9
 _DEFAULT_SLOPE = 0.3566
 _DEFAULT_INTERCEPT = 0.2738
+# From here X is visibly diploid. Used only when there is no Y evidence to weigh it against.
+_DIPLOID_X_HET_RATIO = 0.4
 
 
 # ---------------------------------------------------------------------------
@@ -576,10 +578,13 @@ def _classify(
     x_auto_ratio: Optional[float],
     thresholds: DecisionThresholds,
 ) -> InferredSex:
-    y = y_density if y_density is not None else 0.0
+    if y_density is None:
+        # No Y locus was looked at, which is not the same as Y being absent.
+        x_is_diploid = x_auto_ratio is not None and x_auto_ratio >= _DIPLOID_X_HET_RATIO
+        return InferredSex.FEMALE if x_is_diploid else InferredSex.INDETERMINATE
     x = x_auto_ratio if x_auto_ratio is not None else 0.0
     threshold = thresholds.slope * x + thresholds.intercept
-    return InferredSex.MALE if y > threshold else InferredSex.FEMALE
+    return InferredSex.MALE if y_density > threshold else InferredSex.FEMALE
 
 
 # ---------------------------------------------------------------------------

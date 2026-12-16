@@ -10,6 +10,7 @@ repository = "https://docs.rs/infer_sex/latest/"
 readme = "README.md"
 keywords = ["genomics", "bioinformatics", "genetics", "sex"]
 categories = ["science", "science::bioinformatics", "algorithms"]
+exclude = ["data"]
 
 [lib]
 name = "infer_sex"

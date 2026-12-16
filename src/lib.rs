@@ -45,52 +45,20 @@
 //!
 //! The library returns `InferredSex::Male`, `InferredSex::Female`, or
 //! `InferredSex::Indeterminate` when no sex-chromosome evidence is observed, or
-//! when the platform has no Y loci and X does not look diploid. If you do not supply [`DecisionThresholds`], a built-in default heuristic is
-//! used to derive the call while still exposing the underlying metrics for
+//! when the platform has no Y loci and X does not look diploid. If you do not supply
+//! [`DecisionThresholds`], the default ones are used. The report has the underlying metrics for
 //! custom downstream logic.
 //!
 //! ## Platform definitions (`n_attempted_*`)
 //!
 //! The attempted locus counts must match the exact loci that will be streamed into
-//! [`process_variant`]. A common pattern is to pre-scan a BIM (or similar) file:
-//!
-//! ```no_run
-//! use infer_sex::PlatformDefinition;
-//!
-//! struct BimRow { chrom: String, pos: u64 }
-//!
-//! fn derive_platform_from_bim(rows: impl Iterator<Item = BimRow>) -> PlatformDefinition {
-//!     let mut auto = 0u64;
-//!     let mut y_nonpar = 0u64;
-//!     fn is_in_y_par(_pos: u64) -> bool { unimplemented!("project-specific PAR check") }
-//!     for row in rows {
-//!         match row.chrom.as_str() {
-//!             "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12"
-//!             | "13" | "14" | "15" | "16" | "17" | "18" | "19" | "20" | "21" | "22" => {
-//!                 auto += 1;
-//!             }
-//!             "Y" => {
-//!                 if !is_in_y_par(row.pos) {
-//!                     y_nonpar += 1;
-//!                 }
-//!             }
-//!             _ => {}
-//!         }
-//!     }
-//!     PlatformDefinition {
-//!         n_attempted_autosomes: auto,
-//!         n_attempted_y_nonpar: y_nonpar,
-//!     }
-//! }
-//! ```
+//! [`SexInferenceAccumulator::process_variant`]. A common pattern is to pre-scan a BIM (or similar)
+//! file, counting the sites on chromosomes 1 to 22 and the Y sites for which
+//! [`GenomeBuild::is_in_y_non_par`] holds.
 //!
 //! The variant stream passed to [`SexInferenceAccumulator`] must be derived from the
 //! same locus set; down-sampling autosomes for speed requires that
 //! `n_attempted_autosomes` reflect the down-sampled set.
-
-//=============================================================================
-//  Public API Surface
-//=============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenomeBuild {
@@ -271,105 +239,70 @@ pub enum InferenceError {
 pub struct SexInferenceAccumulator {
     config: InferenceConfig,
     constants: AlgorithmConstants,
-    counters: internal::EvidenceCounters,
+    report: EvidenceReport,
 }
-
-//=============================================================================
-//  Internal Implementation Details
-//=============================================================================
-
-mod internal {
-    #[derive(Default, Debug)]
-    pub(crate) struct EvidenceCounters {
-        pub(crate) auto_valid_count: u64,
-        pub(crate) auto_het_count: u64,
-        pub(crate) x_non_par_valid_count: u64,
-        pub(crate) x_non_par_het_count: u64,
-        pub(crate) x_par_valid_count: u64,
-        pub(crate) x_par_het_count: u64,
-        pub(crate) y_non_par_valid_count: u64,
-        pub(crate) y_par_valid_count: u64,
-    }
-}
-
-//=============================================================================
-//  Public Struct Implementations
-//=============================================================================
 
 impl SexInferenceAccumulator {
     pub fn new(config: InferenceConfig) -> Self {
         Self {
             constants: AlgorithmConstants::from_build(config.build),
             config,
-            counters: internal::EvidenceCounters::default(),
+            report: EvidenceReport::default(),
         }
     }
 
     pub fn process_variant(&mut self, variant: &VariantInfo) {
+        let report = &mut self.report;
+        let het = u64::from(variant.is_heterozygous);
         match variant.chrom {
             Chromosome::Autosome => {
-                self.counters.auto_valid_count += 1;
-                if variant.is_heterozygous {
-                    self.counters.auto_het_count += 1;
-                }
+                report.auto_valid_count += 1;
+                report.auto_het_count += het;
             }
             Chromosome::X => {
                 if self.constants.is_in_x_par(variant.pos) {
-                    self.counters.x_par_valid_count += 1;
-                    if variant.is_heterozygous {
-                        self.counters.x_par_het_count += 1;
-                    }
+                    report.x_par_valid_count += 1;
+                    report.x_par_het_count += het;
                 } else if self.constants.is_in_x_non_par(variant.pos) {
-                    self.counters.x_non_par_valid_count += 1;
-                    if variant.is_heterozygous {
-                        self.counters.x_non_par_het_count += 1;
-                    }
+                    report.x_non_par_valid_count += 1;
+                    report.x_non_par_het_count += het;
                 }
             }
             Chromosome::Y => {
                 if self.constants.is_in_y_par(variant.pos) {
-                    self.counters.y_par_valid_count += 1;
+                    report.y_par_valid_count += 1;
                 } else if self.constants.is_in_y_non_par(variant.pos) {
-                    self.counters.y_non_par_valid_count += 1;
+                    report.y_non_par_valid_count += 1;
                 }
             }
         }
     }
 
     pub fn finish(self) -> Result<InferenceResult, InferenceError> {
-        if self.config.platform.n_attempted_autosomes == 0 {
+        let platform = self.config.platform;
+        let epsilon = self.constants.epsilon;
+        let mut report = self.report;
+
+        if platform.n_attempted_autosomes == 0 {
             return Err(InferenceError::InvalidPlatformCounts(
                 "n_attempted_autosomes must be > 0",
             ));
         }
-        if self.counters.auto_valid_count > self.config.platform.n_attempted_autosomes {
+        if report.auto_valid_count > platform.n_attempted_autosomes {
             return Err(InferenceError::ObservedExceedsAttempted(
                 "observed autosomal variants exceed platform definition",
             ));
         }
-        if self.counters.y_non_par_valid_count > self.config.platform.n_attempted_y_nonpar {
+        if report.y_non_par_valid_count > platform.n_attempted_y_nonpar {
             return Err(InferenceError::ObservedExceedsAttempted(
                 "observed Y non-PAR variants exceed platform definition",
             ));
         }
 
-        let mut report = EvidenceReport {
-            auto_valid_count: self.counters.auto_valid_count,
-            auto_het_count: self.counters.auto_het_count,
-            x_non_par_valid_count: self.counters.x_non_par_valid_count,
-            x_non_par_het_count: self.counters.x_non_par_het_count,
-            x_par_valid_count: self.counters.x_par_valid_count,
-            x_par_het_count: self.counters.x_par_het_count,
-            y_non_par_valid_count: self.counters.y_non_par_valid_count,
-            y_par_valid_count: self.counters.y_par_valid_count,
-            ..EvidenceReport::default()
-        };
-
-        let total_sex_observed = self.counters.x_non_par_valid_count
-            + self.counters.x_par_valid_count
-            + self.counters.y_non_par_valid_count
-            + self.counters.y_par_valid_count;
-
+        let total_sex_observed = report.x_non_par_valid_count
+            + report.x_par_valid_count
+            + report.y_non_par_valid_count
+            + report.y_par_valid_count;
         if total_sex_observed == 0 {
             return Ok(InferenceResult {
                 final_call: InferredSex::Indeterminate,
@@ -377,41 +310,28 @@ impl SexInferenceAccumulator {
             });
         }
 
-        let y_density = if self.counters.auto_valid_count == 0
-            || self.config.platform.n_attempted_y_nonpar == 0
-        {
-            None
-        } else {
-            let auto_rate = (self.counters.auto_valid_count as f64 + self.constants.epsilon)
-                / self.config.platform.n_attempted_autosomes as f64;
-            let y_rate = self.counters.y_non_par_valid_count as f64
-                / self.config.platform.n_attempted_y_nonpar as f64;
-            Some(y_rate / auto_rate)
-        };
+        let auto_valid = report.auto_valid_count as f64 + epsilon;
+        if report.auto_valid_count > 0 && platform.n_attempted_y_nonpar > 0 {
+            let auto_rate = auto_valid / platform.n_attempted_autosomes as f64;
+            let y_rate = report.y_non_par_valid_count as f64 / platform.n_attempted_y_nonpar as f64;
+            report.y_genome_density = Some(y_rate / auto_rate);
+        }
+        if report.auto_valid_count > 0 && report.x_non_par_valid_count > 0 {
+            let auto_het_rate = report.auto_het_count as f64 / auto_valid;
+            let x_het_rate =
+                report.x_non_par_het_count as f64 / (report.x_non_par_valid_count as f64 + epsilon);
+            report.x_autosome_het_ratio = Some(x_het_rate / (auto_het_rate + epsilon));
+        }
+        report.composite_sex_index = report
+            .y_genome_density
+            .zip(report.x_autosome_het_ratio)
+            .map(|(y, x)| y / (x + epsilon));
 
-        let x_auto_ratio =
-            if self.counters.auto_valid_count == 0 || self.counters.x_non_par_valid_count == 0 {
-                None
-            } else {
-                let auto_het_rate = self.counters.auto_het_count as f64
-                    / (self.counters.auto_valid_count as f64 + self.constants.epsilon);
-                let x_het_rate = self.counters.x_non_par_het_count as f64
-                    / (self.counters.x_non_par_valid_count as f64 + self.constants.epsilon);
-                Some(x_het_rate / (auto_het_rate + self.constants.epsilon))
-            };
-
-        let composite = match (y_density, x_auto_ratio) {
-            (Some(y), Some(x)) => Some(y / (x + self.constants.epsilon)),
-            _ => None,
-        };
-
-        report.y_genome_density = y_density;
-        report.x_autosome_het_ratio = x_auto_ratio;
-        report.composite_sex_index = composite;
-
-        let thresholds = self.config.thresholds.unwrap_or_default();
-        let final_call = classify_sex(y_density, x_auto_ratio, thresholds);
-
+        let final_call = classify_sex(
+            report.y_genome_density,
+            report.x_autosome_het_ratio,
+            self.config.thresholds.unwrap_or_default(),
+        );
         Ok(InferenceResult { final_call, report })
     }
 }
@@ -442,62 +362,57 @@ fn classify_sex(
     }
 }
 
-//=============================================================================
-//  Tests
-//=============================================================================
-
 #[cfg(test)]
 mod tests {
-    use flate2::read::GzDecoder;
     use super::*;
+    use flate2::read::GzDecoder;
     use std::fs::File;
     use std::io::{BufRead, BufReader};
 
-    fn config38() -> InferenceConfig {
-        InferenceConfig {
+    const AUTOSOME: u64 = 1_000_000;
+    const X: u64 = 10_000_000;
+    const Y: u64 = 5_000_000;
+
+    fn accumulator(
+        n_attempted_autosomes: u64,
+        n_attempted_y_nonpar: u64,
+    ) -> SexInferenceAccumulator {
+        SexInferenceAccumulator::new(InferenceConfig {
             build: GenomeBuild::Build38,
             platform: PlatformDefinition {
-                n_attempted_autosomes: 2_000,
-                n_attempted_y_nonpar: 1_000,
+                n_attempted_autosomes,
+                n_attempted_y_nonpar,
             },
-            thresholds: Some(DecisionThresholds::default()),
-        }
+            thresholds: None,
+        })
     }
 
-    fn gen_variant(chrom: Chromosome, pos: u64, is_het: bool) -> VariantInfo {
-        VariantInfo {
-            chrom,
-            pos,
-            is_heterozygous: is_het,
+    /// Adds `n` neighbouring variants; every `het_every`th one is heterozygous, none if it is 0.
+    fn feed(
+        acc: &mut SexInferenceAccumulator,
+        chrom: Chromosome,
+        start: u64,
+        n: u64,
+        het_every: u64,
+    ) {
+        for i in 0..n {
+            acc.process_variant(&VariantInfo {
+                chrom,
+                pos: start + i,
+                is_heterozygous: het_every > 0 && i % het_every == 0,
+            });
         }
     }
 
     #[test]
     fn female_sample_shows_high_x_het_ratio_and_low_y_density() {
-        let mut acc = SexInferenceAccumulator::new(config38());
+        let mut acc = accumulator(2_000, 1_000);
+        feed(&mut acc, Chromosome::Autosome, AUTOSOME, 1_500, 2);
+        feed(&mut acc, Chromosome::X, X, 400, 1);
+        feed(&mut acc, Chromosome::Y, Y, 2, 0);
 
-        // Autosomes: solid callability and moderate heterozygosity.
-        for i in 0..1_500 {
-            acc.process_variant(&gen_variant(
-                Chromosome::Autosome,
-                1_000_000 + i,
-                i % 2 == 0,
-            ));
-        }
-
-        // X non-PAR: heterozygous sites consistent with XX.
-        for i in 0..400 {
-            acc.process_variant(&gen_variant(Chromosome::X, 10_000_000 + i, true));
-        }
-
-        // Y: minimal non-PAR signal.
-        for i in 0..2 {
-            acc.process_variant(&gen_variant(Chromosome::Y, 5_000_000 + i, false));
-        }
-
-        let result = acc.finish();
-        let report = result.as_ref().unwrap().report.clone();
-        assert_eq!(result.unwrap().final_call, InferredSex::Female);
+        let InferenceResult { final_call, report } = acc.finish().unwrap();
+        assert_eq!(final_call, InferredSex::Female);
         assert!(report.y_genome_density.unwrap() < 0.1);
         assert!(report.x_autosome_het_ratio.unwrap() > 0.5);
         assert!(report.composite_sex_index.unwrap() < 0.5);
@@ -505,39 +420,13 @@ mod tests {
 
     #[test]
     fn male_sample_shows_high_y_density_and_low_x_het_ratio() {
-        let mut acc = SexInferenceAccumulator::new(config38());
-        let constants = AlgorithmConstants::from_build(GenomeBuild::Build38);
+        let mut acc = accumulator(2_000, 1_000);
+        feed(&mut acc, Chromosome::Autosome, AUTOSOME, 1_000, 3);
+        feed(&mut acc, Chromosome::X, X, 400, 0);
+        feed(&mut acc, Chromosome::Y, Y, 400, 0);
 
-        // Autosomes: valid and heterozygous calls for normalization.
-        for i in 0..1_000 {
-            acc.process_variant(&gen_variant(
-                Chromosome::Autosome,
-                1_000_000 + i,
-                i % 3 == 0,
-            ));
-        }
-
-        // X non-PAR: haploid-like (no hets).
-        for i in 0..400 {
-            acc.process_variant(&gen_variant(
-                Chromosome::X,
-                constants.non_par_x.0 + 10 + i,
-                false,
-            ));
-        }
-
-        // Y non-PAR: strong presence.
-        for i in 0..400 {
-            acc.process_variant(&gen_variant(
-                Chromosome::Y,
-                constants.non_par_y.0 + 10 + i,
-                false,
-            ));
-        }
-
-        let result = acc.finish();
-        let report = result.as_ref().unwrap().report.clone();
-        assert_eq!(result.unwrap().final_call, InferredSex::Male);
+        let InferenceResult { final_call, report } = acc.finish().unwrap();
+        assert_eq!(final_call, InferredSex::Male);
         assert!(report.y_genome_density.unwrap() > 0.5);
         assert!(report.x_autosome_het_ratio.unwrap() < 0.2);
         assert!(report.composite_sex_index.unwrap() > 1.0);
@@ -545,21 +434,13 @@ mod tests {
 
     #[test]
     fn par_variants_do_not_influence_non_par_metrics() {
-        let mut acc = SexInferenceAccumulator::new(config38());
-        let constants = AlgorithmConstants::from_build(GenomeBuild::Build38);
-
-        // Autosome baseline.
-        for i in 0..100 {
-            acc.process_variant(&gen_variant(Chromosome::Autosome, 1_000_000 + i, false));
-        }
-
-        // X PAR variants: should not affect X non-PAR counts.
-        acc.process_variant(&gen_variant(Chromosome::X, constants.par1_x.0 + 10, true));
-        acc.process_variant(&gen_variant(Chromosome::X, constants.par2_x.0 + 10, true));
-
-        // Y PAR variants: should not affect Y non-PAR counts.
-        acc.process_variant(&gen_variant(Chromosome::Y, constants.par1_y.0 + 10, false));
-        acc.process_variant(&gen_variant(Chromosome::Y, constants.par2_y.0 + 10, false));
+        let constants = GenomeBuild::Build38.algorithm_constants();
+        let mut acc = accumulator(2_000, 1_000);
+        feed(&mut acc, Chromosome::Autosome, AUTOSOME, 100, 0);
+        feed(&mut acc, Chromosome::X, constants.par1_x.0 + 10, 1, 1);
+        feed(&mut acc, Chromosome::X, constants.par2_x.0 + 10, 1, 1);
+        feed(&mut acc, Chromosome::Y, constants.par1_y.0 + 10, 1, 0);
+        feed(&mut acc, Chromosome::Y, constants.par2_y.0 + 10, 1, 0);
 
         let report = acc.finish().unwrap().report;
         assert_eq!(report.x_non_par_valid_count, 0);
@@ -569,252 +450,83 @@ mod tests {
 
     #[test]
     fn metrics_are_platform_invariant_when_counts_scale() {
-        let constants = AlgorithmConstants::from_build(GenomeBuild::Build38);
+        let [small, large] = [1, 2].map(|scale| {
+            let mut acc = accumulator(2_000 * scale, 500 * scale);
+            feed(&mut acc, Chromosome::Autosome, AUTOSOME, 1_000 * scale, 5);
+            feed(&mut acc, Chromosome::X, X, 400 * scale, 10);
+            feed(&mut acc, Chromosome::Y, Y, 200 * scale, 0);
+            acc.finish().unwrap().report
+        });
 
-        let config_small = InferenceConfig {
-            build: GenomeBuild::Build38,
-            platform: PlatformDefinition {
-                n_attempted_autosomes: 2_000,
-                n_attempted_y_nonpar: 500,
-            },
-            thresholds: None,
-        };
-
-        let config_large = InferenceConfig {
-            build: GenomeBuild::Build38,
-            platform: PlatformDefinition {
-                n_attempted_autosomes: 4_000,
-                n_attempted_y_nonpar: 1_000,
-            },
-            thresholds: None,
-        };
-
-        let mut acc_small = SexInferenceAccumulator::new(config_small);
-        let mut acc_large = SexInferenceAccumulator::new(config_large);
-
-        // Small platform counts.
-        for i in 0..1_000 {
-            acc_small.process_variant(&gen_variant(
-                Chromosome::Autosome,
-                1_000_000 + i,
-                i % 5 == 0,
-            ));
-        }
-        for i in 0..400 {
-            acc_small.process_variant(&gen_variant(
-                Chromosome::X,
-                constants.non_par_x.0 + 10 + i,
-                i % 10 == 0,
-            ));
-        }
-        for i in 0..200 {
-            acc_small.process_variant(&gen_variant(
-                Chromosome::Y,
-                constants.non_par_y.0 + 10 + i,
-                false,
-            ));
-        }
-
-        // Large platform counts with doubled observations.
-        for i in 0..2_000 {
-            acc_large.process_variant(&gen_variant(
-                Chromosome::Autosome,
-                2_000_000 + i,
-                i % 5 == 0,
-            ));
-        }
-        for i in 0..800 {
-            acc_large.process_variant(&gen_variant(
-                Chromosome::X,
-                constants.non_par_x.0 + 1000 + i,
-                i % 10 == 0,
-            ));
-        }
-        for i in 0..400 {
-            acc_large.process_variant(&gen_variant(
-                Chromosome::Y,
-                constants.non_par_y.0 + 1000 + i,
-                false,
-            ));
-        }
-
-        let small_report = acc_small.finish().unwrap().report;
-        let large_report = acc_large.finish().unwrap().report;
-
-        let small_y = small_report.y_genome_density.unwrap();
-        let large_y = large_report.y_genome_density.unwrap();
-        assert!((small_y - large_y).abs() < 1e-9);
-
-        let small_x = small_report.x_autosome_het_ratio.unwrap();
-        let large_x = large_report.x_autosome_het_ratio.unwrap();
-        assert!((small_x - large_x).abs() < 1e-9);
+        let y = [&small, &large].map(|report| report.y_genome_density.unwrap());
+        assert!((y[0] - y[1]).abs() < 1e-9);
+        let x = [&small, &large].map(|report| report.x_autosome_het_ratio.unwrap());
+        assert!((x[0] - x[1]).abs() < 1e-9);
     }
 
     #[test]
-    fn allows_x_only_platforms_and_derives_call_from_x_ratio() {
-        let constants = AlgorithmConstants::from_build(GenomeBuild::Build38);
-        let config = InferenceConfig {
-            build: GenomeBuild::Build38,
-            platform: PlatformDefinition {
-                n_attempted_autosomes: 1_000,
-                n_attempted_y_nonpar: 0,
-            },
-            thresholds: Some(DecisionThresholds::default()),
-        };
+    fn without_y_loci_only_a_diploid_x_decides() {
+        for (het_every, call) in [(1, InferredSex::Female), (0, InferredSex::Indeterminate)] {
+            let mut acc = accumulator(1_000, 0);
+            feed(&mut acc, Chromosome::Autosome, AUTOSOME, 500, 2);
+            feed(&mut acc, Chromosome::X, X, 200, het_every);
 
-        let mut acc = SexInferenceAccumulator::new(config);
-
-        // Autosomes: balanced heterozygosity to normalize against.
-        for i in 0..500 {
-            acc.process_variant(&gen_variant(
-                Chromosome::Autosome,
-                1_000_000 + i,
-                i % 2 == 0,
-            ));
+            let InferenceResult { final_call, report } = acc.finish().unwrap();
+            assert_eq!(report.y_genome_density, None);
+            assert_eq!(report.x_autosome_het_ratio.unwrap() > 0.5, het_every == 1);
+            assert_eq!(final_call, call);
         }
-
-        // X non-PAR: strong heterozygosity indicative of XX.
-        for i in 0..200 {
-            acc.process_variant(&gen_variant(
-                Chromosome::X,
-                constants.non_par_x.0 + 10 + i,
-                true,
-            ));
-        }
-
-        let result = acc.finish().unwrap();
-        let report = result.report;
-
-        assert!(report.y_genome_density.is_none());
-        assert!(report.x_autosome_het_ratio.unwrap() > 0.5);
-        assert_eq!(result.final_call, InferredSex::Female);
-    }
-
-    #[test]
-    fn a_haploid_x_without_y_loci_is_indeterminate() {
-        let mut config = config38();
-        config.platform.n_attempted_y_nonpar = 0;
-        let mut acc = SexInferenceAccumulator::new(config);
-        for i in 0..500 {
-            acc.process_variant(&gen_variant(
-                Chromosome::Autosome,
-                1_000_000 + i,
-                i % 2 == 0,
-            ));
-        }
-        for i in 0..200 {
-            acc.process_variant(&gen_variant(Chromosome::X, 10_000_000 + i, false));
-        }
-
-        let result = acc.finish().unwrap();
-        assert_eq!(result.report.y_genome_density, None);
-        assert_eq!(result.final_call, InferredSex::Indeterminate);
     }
 
     #[test]
     fn autosome_only_samples_return_indeterminate() {
-        let mut acc = SexInferenceAccumulator::new(config38());
+        let mut acc = accumulator(2_000, 1_000);
+        feed(&mut acc, Chromosome::Autosome, AUTOSOME, 1_000, 2);
 
-        for i in 0..1_000 {
-            acc.process_variant(&gen_variant(
-                Chromosome::Autosome,
-                1_000_000 + i,
-                i % 2 == 0,
-            ));
-        }
-
-        let result = acc.finish().unwrap();
-        assert_eq!(result.final_call, InferredSex::Indeterminate);
-        assert!(result.report.y_genome_density.is_none());
-        assert!(result.report.x_autosome_het_ratio.is_none());
-        assert!(result.report.composite_sex_index.is_none());
+        let InferenceResult { final_call, report } = acc.finish().unwrap();
+        assert_eq!(final_call, InferredSex::Indeterminate);
+        assert!(report.y_genome_density.is_none());
+        assert!(report.x_autosome_het_ratio.is_none());
+        assert!(report.composite_sex_index.is_none());
     }
 
     #[test]
     fn errors_when_platform_counts_are_zero_or_mismatched() {
-        let bad_platform = PlatformDefinition {
-            n_attempted_autosomes: 0,
-            n_attempted_y_nonpar: 10,
-        };
-        let config = InferenceConfig {
-            build: GenomeBuild::Build38,
-            platform: bad_platform,
-            thresholds: None,
-        };
-        let acc = SexInferenceAccumulator::new(config);
         assert!(matches!(
-            acc.finish(),
+            accumulator(0, 10).finish(),
             Err(InferenceError::InvalidPlatformCounts(_))
         ));
 
-        let mut acc = SexInferenceAccumulator::new(config38());
-        // Feed more autosomal variants than allowed.
-        for i in 0..2_100 {
-            acc.process_variant(&gen_variant(Chromosome::Autosome, 1_000_000 + i, false));
-        }
-        let err = acc.finish().unwrap_err();
-        assert!(matches!(err, InferenceError::ObservedExceedsAttempted(_)));
+        let mut acc = accumulator(2_000, 1_000);
+        feed(&mut acc, Chromosome::Autosome, AUTOSOME, 2_100, 0);
+        assert!(matches!(
+            acc.finish(),
+            Err(InferenceError::ObservedExceedsAttempted(_))
+        ));
     }
 
-    fn open_dtc_reader(path: &str) -> std::io::Result<Box<dyn BufRead>> {
-        let file = File::open(path)?;
-        if path.ends_with(".gz") {
-            let decoder = GzDecoder::new(file);
-            Ok(Box::new(BufReader::new(decoder)))
-        } else {
-            Ok(Box::new(BufReader::new(file)))
-        }
-    }
-
-    fn for_each_dtc_row<F>(path: &str, mut f: F) -> std::io::Result<()>
-    where
-        F: FnMut(Chromosome, u64, &str),
-    {
-        let reader = open_dtc_reader(path)?;
-
+    /// Chromosome, position and genotype of every site of a 23andMe file.
+    fn dtc_rows(path: &str) -> Vec<(Chromosome, u64, String)> {
+        let reader = BufReader::new(GzDecoder::new(File::open(path).unwrap()));
+        let mut rows = Vec::new();
         for line in reader.lines() {
-            let line = line?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            let line = line.unwrap();
+            let fields: Vec<&str> = line.trim().split('\t').collect();
+            let [_, chrom, pos, genotype] = fields[..] else {
                 continue;
-            }
-            let fields: Vec<&str> = trimmed.split('\t').collect();
-            if fields.len() < 4 {
+            };
+            let Ok(pos) = pos.parse() else {
                 continue;
-            }
-
-            let chrom = match fields[1].trim() {
+            };
+            let chrom = match chrom {
                 "X" => Chromosome::X,
                 "Y" => Chromosome::Y,
                 "MT" => continue,
-                "23" => Chromosome::X,
-                "24" => Chromosome::Y,
-                "25" => continue,
-                other => match other.parse::<u8>() {
-                    Ok(n) if (1..=22).contains(&n) => Chromosome::Autosome,
-                    _ => continue,
-                },
+                _ => Chromosome::Autosome,
             };
-
-            let pos = match fields[2].trim().parse::<u64>() {
-                Ok(pos) => pos,
-                Err(_) => continue,
-            };
-
-            f(chrom, pos, fields[3].trim());
+            rows.push((chrom, pos, genotype.to_string()));
         }
-
-        Ok(())
-    }
-
-    fn is_missing_genotype(genotype: &str) -> bool {
-        let g = genotype.trim();
-        g.is_empty() || g.contains('-') || g == "0" || g == "00" || g.eq_ignore_ascii_case("NA")
-    }
-
-    fn is_heterozygous(genotype: &str) -> bool {
-        let g = genotype.as_bytes();
-        g.len() == 2 && g[0] != g[1]
+        rows
     }
 
     #[test]
@@ -823,52 +535,37 @@ mod tests {
             "{}/data/genome_Christopher_Smith_v5_Full_20230926164611_test.txt.gz",
             env!("CARGO_MANIFEST_DIR")
         );
-        let constants = AlgorithmConstants::from_build(GenomeBuild::Build37);
-
-        let mut attempted_autosomes = 0_u64;
-        let mut attempted_y_nonpar = 0_u64;
-        for_each_dtc_row(&path, |chrom, pos, _geno| {
-            match chrom {
-                Chromosome::Autosome => attempted_autosomes += 1,
-                Chromosome::Y => {
-                    if constants.is_in_y_non_par(pos) {
-                        attempted_y_nonpar += 1;
-                    }
-                }
-                Chromosome::X => {}
-            }
-        })
-        .expect("failed to scan DTC data for platform counts");
-
-        assert!(attempted_autosomes > 0);
-        assert!(attempted_y_nonpar > 0);
-
-        let config = InferenceConfig {
-            build: GenomeBuild::Build37,
-            platform: PlatformDefinition {
-                n_attempted_autosomes: attempted_autosomes,
-                n_attempted_y_nonpar: attempted_y_nonpar,
-            },
-            thresholds: Some(DecisionThresholds::default()),
+        let rows = dtc_rows(&path);
+        let build = GenomeBuild::Build37;
+        let autosomal = rows
+            .iter()
+            .filter(|(chrom, ..)| *chrom == Chromosome::Autosome);
+        let y_non_par = rows
+            .iter()
+            .filter(|(chrom, pos, _)| *chrom == Chromosome::Y && build.is_in_y_non_par(*pos));
+        let platform = PlatformDefinition {
+            n_attempted_autosomes: autosomal.count() as u64,
+            n_attempted_y_nonpar: y_non_par.count() as u64,
         };
-        let mut acc = SexInferenceAccumulator::new(config);
+        assert!(platform.n_attempted_autosomes > 0);
+        assert!(platform.n_attempted_y_nonpar > 0);
 
-        for_each_dtc_row(&path, |chrom, pos, geno| {
-            if is_missing_genotype(geno) {
-                return;
-            }
-            let variant = VariantInfo {
-                chrom,
-                pos,
-                is_heterozygous: is_heterozygous(geno),
-            };
-            acc.process_variant(&variant);
-        })
-        .expect("failed to parse DTC data for inference");
-
-        let result = acc.finish().unwrap();
-        println!("inferred sex: {:?}", result.final_call);
-        println!("report: {:#?}", result.report);
-        assert_eq!(result.final_call, InferredSex::Male);
+        let mut acc = SexInferenceAccumulator::new(InferenceConfig {
+            build,
+            platform,
+            thresholds: None,
+        });
+        for (chrom, pos, genotype) in rows
+            .iter()
+            .filter(|(_, _, genotype)| !genotype.contains('-'))
+        {
+            let bases = genotype.as_bytes();
+            acc.process_variant(&VariantInfo {
+                chrom: *chrom,
+                pos: *pos,
+                is_heterozygous: bases.len() == 2 && bases[0] != bases[1],
+            });
+        }
+        assert_eq!(acc.finish().unwrap().final_call, InferredSex::Male);
     }
 }

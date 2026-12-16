@@ -12,13 +12,13 @@ repo) line-for-line on numerics. Differences:
 from __future__ import annotations
 
 import gzip
-import io
 import os
 import warnings
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum
+from itertools import islice
 from pathlib import Path
-from typing import Iterable, Iterator, Optional, Sequence, Tuple, Union
+from typing import Iterable, Iterator, Optional, Tuple, Union
 
 import numpy as np
 
@@ -49,11 +49,6 @@ _DEFAULT_SLOPE = 0.3566
 _DEFAULT_INTERCEPT = 0.2738
 # From here X is visibly diploid. Used only when there is no Y evidence to weigh it against.
 _DIPLOID_X_HET_RATIO = 0.4
-
-
-# ---------------------------------------------------------------------------
-# Public enums
-# ---------------------------------------------------------------------------
 
 
 class GenomeBuild(str, Enum):
@@ -110,11 +105,6 @@ class InferredSex(str, Enum):
     INDETERMINATE = "indeterminate"
 
 
-# ---------------------------------------------------------------------------
-# Errors
-# ---------------------------------------------------------------------------
-
-
 class InferenceError(Exception):
     """Base class for all `infer_sex` errors."""
 
@@ -125,11 +115,6 @@ class InvalidPlatformCounts(InferenceError, ValueError):
 
 class ObservedExceedsAttempted(InferenceError, ValueError):
     """More variants were observed than the platform definition allows."""
-
-
-# ---------------------------------------------------------------------------
-# Dataclasses
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -182,23 +167,23 @@ class AlgorithmConstants:
         b = GenomeBuild.parse(build)
         return cls(**_PAR_COORDS[b.value])
 
-    def is_in_x_par(self, pos: int) -> bool:
-        return (
-            self.par1_x[0] <= pos <= self.par1_x[1]
-            or self.par2_x[0] <= pos <= self.par2_x[1]
-        )
+    # These take one position or an array of them.
 
-    def is_in_x_non_par(self, pos: int) -> bool:
-        return self.non_par_x[0] <= pos <= self.non_par_x[1]
+    def is_in_x_par(self, pos):
+        return _is_within(pos, self.par1_x) | _is_within(pos, self.par2_x)
 
-    def is_in_y_par(self, pos: int) -> bool:
-        return (
-            self.par1_y[0] <= pos <= self.par1_y[1]
-            or self.par2_y[0] <= pos <= self.par2_y[1]
-        )
+    def is_in_x_non_par(self, pos):
+        return _is_within(pos, self.non_par_x)
 
-    def is_in_y_non_par(self, pos: int) -> bool:
-        return self.non_par_y[0] <= pos <= self.non_par_y[1]
+    def is_in_y_par(self, pos):
+        return _is_within(pos, self.par1_y) | _is_within(pos, self.par2_y)
+
+    def is_in_y_non_par(self, pos):
+        return _is_within(pos, self.non_par_y)
+
+
+def _is_within(pos, bounds: Tuple[int, int]):
+    return (bounds[0] <= pos) & (pos <= bounds[1])
 
 
 @dataclass(frozen=True)
@@ -247,19 +232,7 @@ class EvidenceReport:
 
     def as_dict(self) -> dict:
         """Return a plain dict — handy for JSON / DataFrame round-trips."""
-        return {
-            "y_genome_density": self.y_genome_density,
-            "x_autosome_het_ratio": self.x_autosome_het_ratio,
-            "composite_sex_index": self.composite_sex_index,
-            "auto_valid_count": self.auto_valid_count,
-            "auto_het_count": self.auto_het_count,
-            "x_non_par_valid_count": self.x_non_par_valid_count,
-            "x_non_par_het_count": self.x_non_par_het_count,
-            "x_par_valid_count": self.x_par_valid_count,
-            "x_par_het_count": self.x_par_het_count,
-            "y_non_par_valid_count": self.y_non_par_valid_count,
-            "y_par_valid_count": self.y_par_valid_count,
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -280,24 +253,15 @@ class InferenceResult:
         return self.final_call is InferredSex.INDETERMINATE
 
 
-# ---------------------------------------------------------------------------
-# Chromosome coercion
-# ---------------------------------------------------------------------------
-
-
 def _coerce_chromosome(value) -> Chromosome:
     if isinstance(value, Chromosome):
         return value
     if isinstance(value, (int, np.integer)):
-        if value == _CHROM_CODE_AUTO:
-            return Chromosome.AUTOSOME
-        if value == _CHROM_CODE_X:
-            return Chromosome.X
-        if value == _CHROM_CODE_Y:
-            return Chromosome.Y
-        raise ValueError(
-            f"chromosome code {value!r} is not one of 0 (autosome), 1 (X), 2 (Y)"
-        )
+        if value not in _CODE_TO_CHROMOSOME:
+            raise ValueError(
+                f"chromosome code {value!r} is not one of 0 (autosome), 1 (X), 2 (Y)"
+            )
+        return _CODE_TO_CHROMOSOME[value]
     code = _classify_chromosome_token(value)
     if code == _CHROM_CODE_IGNORED:
         raise ValueError(f"{value!r} is not an autosome, X or Y.")
@@ -335,39 +299,10 @@ def _classify_chromosome_token(raw) -> int:
     return _NAME_TO_CODE.get(_chromosome_name(raw), _CHROM_CODE_IGNORED)
 
 
-def _chromosome_codes_from_strings(values: Sequence) -> np.ndarray:
-    """Vectorise common chromosome string formats to internal codes.
-
-    Accepts the full ``Chromosome`` enum, its string values, plain
-    "chrN" / "N" labels, and PLINK's 23-25. Anything else, the
-    mitochondrion included, is encoded as ``-1`` and silently dropped at
-    accumulation time.
-
-    For VCF / PLINK chunks where the same chromosome string repeats
-    thousands of times, we cache the per-token classification inside one
-    call so the second-and-onward occurrences become a dict lookup.
-    """
-    arr = np.asarray(values, dtype=object)
-    out = np.empty(arr.shape, dtype=np.int8)
-    cache: dict = {}
-    for i, raw in enumerate(arr):
-        # Cache by the raw value when it's hashable (str, enum, int);
-        # fall back to direct classification otherwise.
-        try:
-            cached = cache.get(raw)
-        except TypeError:
-            out[i] = _classify_chromosome_token(raw)
-            continue
-        if cached is None:
-            cached = _classify_chromosome_token(raw)
-            cache[raw] = cached
-        out[i] = cached
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Accumulator
-# ---------------------------------------------------------------------------
+def _chromosome_codes_from_strings(values: np.ndarray) -> np.ndarray:
+    values = values.astype(object).tolist()
+    codes = {value: _classify_chromosome_token(value) for value in set(values)}
+    return np.array([codes[value] for value in values], dtype=np.int8)
 
 
 class SexInferenceAccumulator:
@@ -385,14 +320,8 @@ class SexInferenceAccumulator:
             raise TypeError(f"config must be an InferenceConfig, got {type(config).__name__}")
         self._config = config
         self._constants = AlgorithmConstants.from_build(config.build)
-        # 8-slot int64 vector for SIMD-friendly accumulation:
-        # [auto_valid, auto_het, x_non_par_valid, x_non_par_het,
-        #  x_par_valid, x_par_het, y_non_par_valid, y_par_valid]
+        # In the order of the counts in `EvidenceReport`.
         self._counts = np.zeros(8, dtype=np.int64)
-
-    # ------------------------------------------------------------------
-    # Streaming API
-    # ------------------------------------------------------------------
 
     def add(self, chrom, pos: int, is_heterozygous: bool) -> "SexInferenceAccumulator":
         """Add one observation. Returns self for chaining.
@@ -461,58 +390,29 @@ class SexInferenceAccumulator:
             )
 
         c = self._constants
-        het_i = het.astype(np.int64)
-
-        # Autosomes
-        auto_mask = codes == _CHROM_CODE_AUTO
-        self._counts[0] += int(auto_mask.sum())
-        self._counts[1] += int(het_i[auto_mask].sum())
-
-        # X
-        x_mask = codes == _CHROM_CODE_X
-        if x_mask.any():
-            xp = pos[x_mask]
-            xh = het_i[x_mask]
-            par_mask = (
-                ((xp >= c.par1_x[0]) & (xp <= c.par1_x[1]))
-                | ((xp >= c.par2_x[0]) & (xp <= c.par2_x[1]))
+        autosomal, on_x, on_y = (
+            codes == code for code in (_CHROM_CODE_AUTO, _CHROM_CODE_X, _CHROM_CODE_Y)
+        )
+        x_non_par = on_x & c.is_in_x_non_par(pos)
+        x_par = on_x & c.is_in_x_par(pos)
+        self._counts += [
+            np.count_nonzero(mask)
+            for mask in (
+                autosomal,
+                autosomal & het,
+                x_non_par,
+                x_non_par & het,
+                x_par,
+                x_par & het,
+                on_y & c.is_in_y_non_par(pos),
+                on_y & c.is_in_y_par(pos),
             )
-            non_par_mask = (xp >= c.non_par_x[0]) & (xp <= c.non_par_x[1]) & ~par_mask
-            self._counts[4] += int(par_mask.sum())
-            self._counts[5] += int(xh[par_mask].sum())
-            self._counts[2] += int(non_par_mask.sum())
-            self._counts[3] += int(xh[non_par_mask].sum())
-
-        # Y
-        y_mask = codes == _CHROM_CODE_Y
-        if y_mask.any():
-            yp = pos[y_mask]
-            par_mask = (
-                ((yp >= c.par1_y[0]) & (yp <= c.par1_y[1]))
-                | ((yp >= c.par2_y[0]) & (yp <= c.par2_y[1]))
-            )
-            non_par_mask = (yp >= c.non_par_y[0]) & (yp <= c.non_par_y[1]) & ~par_mask
-            self._counts[7] += int(par_mask.sum())
-            self._counts[6] += int(non_par_mask.sum())
-
+        ]
         return self
-
-    # ------------------------------------------------------------------
-    # Finalisation
-    # ------------------------------------------------------------------
 
     def snapshot(self) -> EvidenceReport:
         """Return current raw counts (does not run the classification)."""
-        return EvidenceReport(
-            auto_valid_count=int(self._counts[0]),
-            auto_het_count=int(self._counts[1]),
-            x_non_par_valid_count=int(self._counts[2]),
-            x_non_par_het_count=int(self._counts[3]),
-            x_par_valid_count=int(self._counts[4]),
-            x_par_het_count=int(self._counts[5]),
-            y_non_par_valid_count=int(self._counts[6]),
-            y_par_valid_count=int(self._counts[7]),
-        )
+        return EvidenceReport(None, None, None, *self._counts.tolist())
 
     def finish(self) -> InferenceResult:
         """Compute the final inference. Does not consume the accumulator."""
@@ -587,11 +487,6 @@ def _classify(
     return InferredSex.MALE if y_density > threshold else InferredSex.FEMALE
 
 
-# ---------------------------------------------------------------------------
-# High-level façade
-# ---------------------------------------------------------------------------
-
-
 class SexInferer:
     """Convenience façade over `SexInferenceAccumulator`.
 
@@ -649,8 +544,10 @@ class SexInferer:
         the sample ID (str) or its 0-based column index (int).
         """
         acc = self.accumulator()
-        for codes, positions, hets in _stream_vcf(vcf_path, sample, chunk_size):
-            acc.add_batch(codes, positions, hets)
+        with _open_text(vcf_path) as f:
+            calls = _vcf_calls(f, vcf_path, sample)
+            while chunk := list(islice(calls, max(chunk_size, 1))):
+                acc.add_batch(*zip(*chunk))
         return acc.finish()
 
     def infer_from_plink(
@@ -664,15 +561,7 @@ class SexInferer:
         ``sample`` is either a sample IID/FID string (matches FAM column 2,
         falls back to column 1) or a 0-based index into the FAM file.
         """
-        acc = self.accumulator()
-        for codes, positions, hets in _stream_plink(prefix, sample):
-            acc.add_batch(codes, positions, hets)
-        return acc.finish()
-
-
-# ---------------------------------------------------------------------------
-# Module-level convenience wrappers
-# ---------------------------------------------------------------------------
+        return self.infer_from_arrays(*_read_plink(prefix, sample))
 
 
 def infer_from_records(
@@ -710,21 +599,11 @@ def infer_from_plink(
     return SexInferer(build, platform, thresholds).infer_from_plink(prefix, sample=sample)
 
 
-# ---------------------------------------------------------------------------
-# VCF streaming
-# ---------------------------------------------------------------------------
-
-
-def _open_text(path: Union[str, os.PathLike]) -> io.TextIOBase:
+def _open_text(path: Union[str, os.PathLike]):
     p = Path(path)
     if p.suffix == ".gz":
         return gzip.open(p, "rt", encoding="utf-8", errors="replace")
     return open(p, "r", encoding="utf-8", errors="replace")
-
-
-# ---------------------------------------------------------------------------
-# Platform derivation
-# ---------------------------------------------------------------------------
 
 
 def _count_platform(
@@ -784,137 +663,65 @@ def platform_from_vcf(
         )
 
 
-def _stream_vcf(
-    vcf_path: Union[str, os.PathLike],
-    sample: Optional[Union[str, int]],
-    chunk_size: int,
-) -> Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """Yield (codes, positions, is_het) numpy chunks from a VCF.
+def _vcf_calls(
+    lines: Iterable[str], vcf_path: Union[str, os.PathLike], sample: Optional[Union[str, int]]
+) -> Iterator[Tuple[str, int, bool]]:
+    """Yield `(chromosome, position, is_het)` of every record where the sample has a genotype."""
+    column: Optional[int] = None
+    for line in lines:
+        if line.startswith("##"):
+            continue
+        fields = line.rstrip("\n").split("\t")
+        if line.startswith("#CHROM"):
+            column = 9 + _sample_index(fields[9:], vcf_path, sample)
+            continue
+        if column is None:
+            raise ValueError(f"{vcf_path}: VCF missing #CHROM header line.")
+        if len(fields) <= column:
+            continue
+        call = dict(zip(fields[8].split(":"), fields[column].split(":")))
+        het = _parse_gt_is_het(call.get("GT", ""))
+        try:
+            pos = int(fields[1])
+        except ValueError:
+            continue
+        if het is not None:
+            yield fields[0], pos, het
 
-    Heterozygous = GT alleles are not all equal. Missing GTs ('.') are
-    treated as non-observations and dropped.
-    """
-    chrom_buf: list = []
-    pos_buf: list = []
-    het_buf: list = []
-    sample_idx: Optional[int] = None
 
-    with _open_text(vcf_path) as f:
-        for raw in f:
-            if not raw:
-                continue
-            if raw.startswith("##"):
-                continue
-            if raw.startswith("#CHROM"):
-                header = raw.rstrip("\n").split("\t")
-                # Format columns 0..8 are fixed; samples start at index 9.
-                samples = header[9:]
-                if not samples:
-                    raise ValueError(
-                        f"{vcf_path}: VCF has no sample columns; cannot infer genotypes."
-                    )
-                if sample is None:
-                    sample_idx = 9
-                    if len(samples) > 1:
-                        # Don't raise — multi-sample VCFs are common and a
-                        # default-to-first-column behaviour is convenient
-                        # for one-off calls. But a silent pick produces
-                        # confusing "wrong sex inferred" bug reports, so
-                        # we surface it via UserWarning and put the
-                        # picked sample ID into the message.
-                        warnings.warn(
-                            f"{vcf_path}: VCF contains {len(samples)} samples; "
-                            f"using the first one ({samples[0]!r}). "
-                            f"Pass sample=... to choose explicitly.",
-                            UserWarning,
-                            stacklevel=4,
-                        )
-                elif isinstance(sample, int):
-                    if not (0 <= sample < len(samples)):
-                        raise IndexError(
-                            f"sample index {sample} out of range (file has {len(samples)} samples)"
-                        )
-                    sample_idx = 9 + sample
-                else:
-                    try:
-                        sample_idx = 9 + samples.index(sample)
-                    except ValueError:
-                        raise KeyError(
-                            f"sample {sample!r} not found in VCF (available: {samples})"
-                        ) from None
-                continue
-            if sample_idx is None:
-                raise ValueError(f"{vcf_path}: VCF missing #CHROM header line.")
-            fields = raw.rstrip("\n").split("\t")
-            if len(fields) <= sample_idx:
-                continue
-            chrom_buf.append(fields[0])
-            try:
-                pos_buf.append(int(fields[1]))
-            except ValueError:
-                # malformed line; skip
-                chrom_buf.pop()
-                continue
-            fmt = fields[8].split(":") if len(fields) > 8 else ["GT"]
-            try:
-                gt_field_idx = fmt.index("GT")
-            except ValueError:
-                # No GT in this row — drop.
-                chrom_buf.pop()
-                pos_buf.pop()
-                continue
-            sample_parts = fields[sample_idx].split(":")
-            if gt_field_idx >= len(sample_parts):
-                # Spec violation: sample shorter than FORMAT. Drop.
-                chrom_buf.pop()
-                pos_buf.pop()
-                continue
-            gt_raw = sample_parts[gt_field_idx]
-            het = _parse_gt_is_het(gt_raw)
-            if het is None:
-                chrom_buf.pop()
-                pos_buf.pop()
-                continue
-            het_buf.append(het)
-            if len(chrom_buf) >= chunk_size:
-                yield (
-                    np.asarray(chrom_buf, dtype=object),
-                    np.asarray(pos_buf, dtype=np.int64),
-                    np.asarray(het_buf, dtype=bool),
-                )
-                chrom_buf.clear()
-                pos_buf.clear()
-                het_buf.clear()
-    if chrom_buf:
-        yield (
-            np.asarray(chrom_buf, dtype=object),
-            np.asarray(pos_buf, dtype=np.int64),
-            np.asarray(het_buf, dtype=bool),
-        )
+def _sample_index(
+    samples: list, vcf_path: Union[str, os.PathLike], sample: Optional[Union[str, int]]
+) -> int:
+    if not samples:
+        raise ValueError(f"{vcf_path}: VCF has no sample columns; cannot infer genotypes.")
+    if sample is None:
+        if len(samples) > 1:
+            warnings.warn(
+                f"{vcf_path}: VCF contains {len(samples)} samples; "
+                f"using the first one ({samples[0]!r}). "
+                f"Pass sample=... to choose explicitly.",
+                UserWarning,
+                stacklevel=5,
+            )
+        return 0
+    if isinstance(sample, int):
+        if not (0 <= sample < len(samples)):
+            raise IndexError(
+                f"sample index {sample} out of range (file has {len(samples)} samples)"
+            )
+        return sample
+    if sample not in samples:
+        raise KeyError(f"sample {sample!r} not found in VCF (available: {samples})")
+    return samples.index(sample)
 
 
 def _parse_gt_is_het(gt: str) -> Optional[bool]:
-    """Parse a VCF GT field. Returns None for missing, else bool het."""
-    if not gt or gt in (".", "./.", ".|."):
+    """Parse a VCF GT field. Returns None unless every allele is called."""
+    # VCF 4.4 allows a phasing separator in front as well.
+    alleles = gt.replace("|", "/").lstrip("/").split("/")
+    if not all(allele.isdigit() for allele in alleles):
         return None
-    # Split on either phased or unphased separators. VCF 4.4 allows one in front as well.
-    parts = gt.replace("|", "/").lstrip("/").split("/")
-    alleles = []
-    for p in parts:
-        if p == ".":
-            return None
-        try:
-            alleles.append(int(p))
-        except ValueError:
-            return None
-    if not alleles:
-        return None
-    return any(a != alleles[0] for a in alleles[1:])
-
-
-# ---------------------------------------------------------------------------
-# PLINK streaming
-# ---------------------------------------------------------------------------
+    return len(set(alleles)) > 1
 
 
 def _read_bim(bim_path: Union[str, os.PathLike]) -> Iterator[Tuple[str, str]]:
@@ -933,101 +740,58 @@ def _read_bim(bim_path: Union[str, os.PathLike]) -> Iterator[Tuple[str, str]]:
             yield fields[0], fields[3]
 
 
-def _stream_plink(
-    prefix: Union[str, os.PathLike], sample: Union[str, int]
-) -> Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    prefix = Path(prefix)
-    bed = prefix.with_suffix(".bed") if prefix.suffix == "" else Path(str(prefix) + ".bed")
-    bim = prefix.with_suffix(".bim") if prefix.suffix == "" else Path(str(prefix) + ".bim")
-    fam = prefix.with_suffix(".fam") if prefix.suffix == "" else Path(str(prefix) + ".fam")
-    # If the user passed an already-suffixed path, the construction above
-    # produces silly names; recover by stripping known suffixes.
-    if not bed.exists() and prefix.suffix in {".bed", ".bim", ".fam"}:
-        base = prefix.with_suffix("")
-        bed, bim, fam = base.with_suffix(".bed"), base.with_suffix(".bim"), base.with_suffix(".fam")
+def _read_plink(prefix: Union[str, os.PathLike], sample: Union[str, int]) -> tuple:
+    """The chromosomes, positions and heterozygosity of the sample's called variants."""
+    base = Path(prefix)
+    if base.suffix in {".bed", ".bim", ".fam"} and not Path(f"{base}.bed").exists():
+        base = base.with_suffix("")
+    bed, bim, fam = (Path(f"{base}{suffix}") for suffix in (".bed", ".bim", ".fam"))
     for p in (bed, bim, fam):
         if not p.exists():
             raise FileNotFoundError(p)
 
-    # Resolve sample index from FAM.
     with open(fam, "r") as f:
-        fam_rows = [line.rstrip("\n").split() for line in f if line.strip()]
+        fam_rows = [line.split() for line in f if line.strip()]
+    n_samples = len(fam_rows)
     if isinstance(sample, int):
-        if not (0 <= sample < len(fam_rows)):
-            raise IndexError(f"sample index {sample} out of range; FAM has {len(fam_rows)} rows")
+        if not (0 <= sample < n_samples):
+            raise IndexError(f"sample index {sample} out of range; FAM has {n_samples} rows")
         sample_idx = sample
     else:
-        sample_idx = None
-        for i, row in enumerate(fam_rows):
-            if len(row) >= 2 and (row[1] == sample or row[0] == sample):
-                sample_idx = i
-                break
+        matches = (i for i, row in enumerate(fam_rows) if len(row) >= 2 and sample in row[:2])
+        sample_idx = next(matches, None)
         if sample_idx is None:
             raise KeyError(f"sample {sample!r} not found in {fam}")
 
-    n_samples = len(fam_rows)
-    bytes_per_variant = (n_samples + 3) // 4
-    byte_in_variant = sample_idx // 4
-    bit_in_byte = (sample_idx % 4) * 2
-
-    # Parse BIM positions.
-    bim_chrom: list = []
-    bim_pos: list = []
+    chroms: list = []
+    positions: list = []
     for chrom, pos in _read_bim(bim):
-        bim_chrom.append(chrom)
-        bim_pos.append(int(pos))
-    n_variants = len(bim_chrom)
-    if n_variants == 0:
-        return
+        chroms.append(chrom)
+        positions.append(int(pos))
+    if not chroms:
+        return [], [], []
 
-    # Validate file size + magic, then materialise just the byte column
-    # we need per variant. We use np.memmap (rather than mmap.mmap +
-    # np.frombuffer) because the numpy version cleans up its own buffer
-    # references — no BufferError dance at close — and because fancy
-    # indexing only pages in the bytes we actually touch. For a biobank-
-    # scale .bed (75GB+), the OS only fetches ~n_variants pages.
     with open(bed, "rb") as f:
-        file_size = os.fstat(f.fileno()).st_size
-        expected_size = 3 + bytes_per_variant * n_variants
-        if file_size < 3:
-            raise ValueError(f"{bed}: truncated .bed file (size {file_size})")
         magic = f.read(3)
-        if magic[:2] != b"\x6c\x1b":
-            raise ValueError(f"{bed}: not a PLINK .bed file (bad magic)")
-        if magic[2] != 0x01:
-            raise ValueError(
-                f"{bed}: only variant-major .bed files are supported (magic byte {magic[2]:#x})"
-            )
-        if file_size < expected_size:
-            raise ValueError(
-                f"{bed}: truncated for {n_variants} variants × {bytes_per_variant} bytes "
-                f"(expected {expected_size}, got {file_size})"
-            )
-        if file_size > expected_size:
-            raise ValueError(
-                f"{bed}: does not match its .bim and .fam: {n_variants} variants and "
-                f"{n_samples} samples need {expected_size} bytes, got {file_size}"
-            )
+    if magic[:2] != b"\x6c\x1b":
+        raise ValueError(f"{bed}: not a PLINK .bed file (bad magic)")
+    if magic[2:] != b"\x01":
+        raise ValueError(f"{bed}: only variant-major .bed files are supported")
+    bytes_per_variant = (n_samples + 3) // 4
+    expected_size = 3 + bytes_per_variant * len(chroms)
+    if bed.stat().st_size != expected_size:
+        raise ValueError(
+            f"{bed}: truncated, or does not match its .bim and .fam: {len(chroms)} variants and "
+            f"{n_samples} samples need {expected_size} bytes, got {bed.stat().st_size}"
+        )
 
-    arr = np.memmap(str(bed), dtype=np.uint8, mode="r")
-    # Offset every variant's byte column. arr[offsets].copy() materialises
-    # those bytes into RAM and detaches the result from the memmap so the
-    # mapping can be released immediately.
-    offsets = (
-        np.arange(n_variants, dtype=np.int64) * bytes_per_variant
-        + 3
-        + byte_in_variant
+    # A .bed can exceed the memory; mapping it reads only the pages with the sample's genotypes.
+    column = np.memmap(bed, dtype=np.uint8, mode="r")[3 + sample_idx // 4 :: bytes_per_variant]
+    # 00 hom A1, 01 missing, 10 het, 11 hom A2.
+    genotypes = np.asarray(column >> 2 * (sample_idx % 4)) & 0b11
+    called = genotypes != 0b01
+    return (
+        np.asarray(chroms, dtype=object)[called],
+        np.asarray(positions, dtype=np.int64)[called],
+        genotypes[called] == 0b10,
     )
-    target = np.ascontiguousarray(arr[offsets])
-    del arr  # release the memmap
-
-    gts = (target >> bit_in_byte) & np.uint8(0b11)
-    # PLINK encoding: 00 hom A1, 01 missing, 10 het, 11 hom A2.
-    keep = gts != 0b01
-    if not keep.any():
-        return
-
-    chrom_arr = np.asarray(bim_chrom, dtype=object)[keep]
-    pos_arr = np.asarray(bim_pos, dtype=np.int64)[keep]
-    het_arr = (gts[keep] == 0b10)
-    yield chrom_arr, pos_arr, het_arr

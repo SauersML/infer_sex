@@ -493,14 +493,14 @@ class SexInferenceAccumulator:
         return InferenceResult(final_call=final_call, report=report)
 
 
-# By the number of X chromosomes and whether there is a Y. Anything else is no call.
+# By the number of X chromosomes and whether there is a Y. Anything else is no call, a missing Y
+# alone included: some men have lost it in the sampled tissue.
 _CALLS = {
     (1, True): InferredSex.MALE,
     (1, None): InferredSex.MALE,
     (None, True): InferredSex.MALE,
     (2, False): InferredSex.FEMALE,
     (2, None): InferredSex.FEMALE,
-    (None, False): InferredSex.FEMALE,
 }
 
 

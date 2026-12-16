@@ -45,9 +45,10 @@
 //! * Is there a Y chromosome? Without one, its loci are mostly not called.
 //!
 //! The rate has to be on one side of a gap, and the other answer has to make it improbable: less
-//! than 1 in 1,000 for the number of loci read. One X or a Y is male, two X or no Y is female. The
-//! call is `InferredSex::Indeterminate` when neither question has an answer, or when the answers
-//! contradict each other, as with one X and no Y, two X and a Y, or a mixture of two people.
+//! than 1 in 1,000 for the number of loci read. A Y or one X is male, two X are female. The call is
+//! `InferredSex::Indeterminate` when neither question has an answer, and when the answers contradict
+//! each other, as with one X and no Y, two X and a Y, or a mixture of two people. A missing Y alone
+//! is no call either: some men have lost the Y in the sampled tissue.
 //!
 //! ## Platform definitions (`n_attempted_*`)
 //!
@@ -338,7 +339,8 @@ impl SexInferenceAccumulator {
 
         let final_call = match (report.x_copies, report.has_y) {
             (Some(1) | None, Some(true)) | (Some(1), None) => InferredSex::Male,
-            (Some(2) | None, Some(false)) | (Some(2), None) => InferredSex::Female,
+            // A missing Y alone does not make a woman: some men have lost it in the sampled tissue.
+            (Some(2), Some(false) | None) => InferredSex::Female,
             _ => InferredSex::Indeterminate,
         };
         Ok(InferenceResult { final_call, report })
@@ -355,7 +357,7 @@ const X_WINDOW: u64 = 250_000;
 const X_HET_RATIO_GAP: (f64, f64) = (0.2, 0.35);
 
 /// Y call rate relative to the autosomes: below the first without a Y, above the second with one.
-/// On the same arrays all women are below 0.28 and 99% of men above 0.67.
+/// On the same arrays all women are at 0.28 or below and 99% of men above 0.67.
 const Y_DENSITY_GAP: (f64, f64) = (0.3, 0.6);
 
 /// Fewer heterozygous autosomal calls than this do not measure heterozygosity.
@@ -539,6 +541,18 @@ mod tests {
             assert_eq!((report.x_copies, report.has_y), (Some(x_copies), Some(has_y)));
             assert_eq!(final_call, InferredSex::Indeterminate);
         }
+    }
+
+    #[test]
+    fn a_missing_y_alone_is_not_a_woman() {
+        let mut acc = accumulator(1_000, 100);
+        feed(&mut acc, Chromosome::Autosome, AUTOSOME, 990, 3);
+        feed(&mut acc, Chromosome::X, X, 5, 0);
+        feed(&mut acc, Chromosome::Y, Y, 2, 0);
+
+        let InferenceResult { final_call, report } = acc.finish().unwrap();
+        assert_eq!((report.x_copies, report.has_y), (None, Some(false)));
+        assert_eq!(final_call, InferredSex::Indeterminate);
     }
 
     #[test]

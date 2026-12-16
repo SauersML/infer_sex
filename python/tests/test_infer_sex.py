@@ -97,7 +97,7 @@ def test_female_sample_calls_female():
         acc.add(Chromosome.AUTOSOME, 1_000_000 + i, i % 4 == 0)  # ~25% het
     # X non-PAR with high het rate.
     for i in range(500):
-        acc.add(Chromosome.X, X_NON_PAR_POS + i, True)
+        acc.add(Chromosome.X, X_NON_PAR_POS + 100_000 * i, True)
     # No Y variants → low Y density.
     result = acc.finish()
     assert result.final_call is InferredSex.FEMALE
@@ -170,6 +170,8 @@ def _finish(auto, x, y, *, x_step=100_000):
         # X and Y contradict each other.
         ((1_000, 990, 3), (500, 500, 0), (100, 2, 0), 1, False, InferredSex.INDETERMINATE),
         ((1_000, 990, 3), (500, 500, 3), (100, 95, 0), 2, True, InferredSex.INDETERMINATE),
+        # A missing Y alone is not a woman.
+        ((1_000, 990, 3), (5, 5, 0), (100, 2, 0), None, False, InferredSex.INDETERMINATE),
         # Stray Y calls in a list of variants do not make a woman a man.
         ((1_000, 1_000, 2), (500, 500, 2), (40, 40, 0), 2, None, InferredSex.FEMALE),
     ],
@@ -316,7 +318,7 @@ def test_add_batch_accepts_chromosome_enum_values():
 
 def test_sexinferer_infer_from_records():
     records = [(Chromosome.AUTOSOME, 1_000_000 + i, i % 4 == 0) for i in range(1_500)]
-    records += [(Chromosome.X, X_NON_PAR_POS + i, True) for i in range(500)]
+    records += [(Chromosome.X, X_NON_PAR_POS + 100_000 * i, True) for i in range(500)]
     result = SexInferer(
         build="hg38",
         platform=PlatformDefinition(n_attempted_autosomes=2_000, n_attempted_y_nonpar=1_000),
@@ -359,9 +361,10 @@ def test_infer_from_vcf_plain(tmp_path):
     vcf = tmp_path / "sample.vcf"
     lines = []
     for i in range(1_500):
-        lines.append(f"1\t{1_000_000 + i}\t.\tA\tG\t.\t.\t.\tGT\t0/0")
+        gt = "0/1" if i % 4 == 0 else "0/0"
+        lines.append(f"1\t{1_000_000 + i}\t.\tA\tG\t.\t.\t.\tGT\t{gt}")
     for i in range(500):
-        lines.append(f"X\t{X_NON_PAR_POS + i}\t.\tA\tG\t.\t.\t.\tGT\t0/1")
+        lines.append(f"X\t{X_NON_PAR_POS + 100_000 * i}\t.\tA\tG\t.\t.\t.\tGT\t0/1")
     _make_vcf(vcf, lines)
     result = infer_from_vcf(
         vcf,

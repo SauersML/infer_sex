@@ -95,6 +95,8 @@ class Chromosome(str, Enum):
     X = "x"
     Y = "y"
 
+    __str__ = str.__str__  # numpy makes text of a list of members with it.
+
 
 # `add_batch` takes these codes in place of names, so keep them stable.
 _AUTOSOME, _X, _Y = range(3)
@@ -279,7 +281,7 @@ _MITOCHONDRIAL_NAMES = {"M", "MT", "MITO", "26"}
 
 
 def _chromosome_name(raw) -> str:
-    name = raw.name if isinstance(raw, Chromosome) else str(raw).strip().upper()
+    name = str(raw).strip().upper()
     return name[3:] if name.startswith("CHR") else name
 
 

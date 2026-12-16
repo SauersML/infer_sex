@@ -163,6 +163,7 @@ def test_add_batch_matches_streaming_path():
         np.array([b"1", b"X", b"chrY", b"MT", b"GL000001.1", b"22"]),
         ["autosome", "x", "y", "M", "chrUn", "autosome"],
         [Chromosome.AUTOSOME, Chromosome.X, Chromosome.Y, "MT", "*", Chromosome.AUTOSOME],
+        np.array([Chromosome.AUTOSOME, Chromosome.X, Chromosome.Y, "MT", None, "1"], dtype=object),
         np.array([0, 1, 2, -1, 256, 0]),
     ],
 )

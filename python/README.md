@@ -65,18 +65,7 @@ platform = PlatformDefinition(
 ## Shortcuts: pass what you already know
 
 `infer_sex` never touches the network. Skip build detection by passing
-`build=` directly. Use custom decision thresholds (e.g. one fit on your
-own labelled data) via `DecisionThresholds`:
-
-```python
-from infer_sex import DecisionThresholds
-
-inferer = SexInferer(
-    build="hg38",
-    platform=PlatformDefinition(...),
-    thresholds=DecisionThresholds(slope=0.30, intercept=0.25),
-)
-```
+`build=` directly.
 
 ## Inputs
 
@@ -116,6 +105,8 @@ result.final_call           # InferredSex enum
 result.is_male / .is_female / .is_indeterminate
 result.report.y_genome_density          # Optional[float]
 result.report.x_autosome_het_ratio      # Optional[float]
+result.report.x_copies                  # 1, 2 or None
+result.report.has_y                     # Optional[bool]
 result.report.composite_sex_index       # Optional[float]
 result.report.auto_valid_count          # int (and many more counts)
 result.report.as_dict()                  # plain dict, JSON-ready
@@ -132,9 +123,8 @@ Both subclass `InferenceError`.
 
 ## Cross-language guarantee
 
-Every PAR/non-PAR coordinate, the `1e-9` epsilon, the default
-`DecisionThresholds(slope=0.3566, intercept=0.2738)`, and the
-classification formula are kept byte-identical to `src/lib.rs` in this
+Every PAR/non-PAR coordinate, the `1e-9` epsilon, and the rule for the
+call (see the README at the top of this repo) are kept byte-identical to `src/lib.rs` in this
 same repo. Calls match across languages — feed the same variant stream
 to the Rust accumulator and the Python `SexInferer` and you get the
 same `InferredSex`.

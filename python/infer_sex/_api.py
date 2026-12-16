@@ -12,13 +12,14 @@ repo) line-for-line on numerics. Differences:
 from __future__ import annotations
 
 import gzip
+import math
 import os
 import warnings
 from dataclasses import asdict, dataclass
 from enum import Enum
 from itertools import islice
 from pathlib import Path
-from typing import Iterable, Iterator, Optional, Tuple, Union
+from typing import Callable, Iterable, Iterator, Optional, Tuple, Union
 
 import numpy as np
 
@@ -45,10 +46,12 @@ _PAR_COORDS = {
     ),
 }
 _EPSILON = 1e-9
-_DEFAULT_SLOPE = 0.3566
-_DEFAULT_INTERCEPT = 0.2738
-# From here X is visibly diploid. Used only when there is no Y evidence to weigh it against.
-_DIPLOID_X_HET_RATIO = 0.4
+# src/lib.rs explains these five.
+_X_WINDOW = 250_000
+_X_HET_RATIO_GAP = (0.2, 0.35)
+_Y_DENSITY_GAP = (0.3, 0.6)
+_MIN_AUTOSOMAL_HETS = 10
+_LOG_ODDS_NEEDED = math.log(1_000)
 
 
 class GenomeBuild(str, Enum):
@@ -139,18 +142,6 @@ class PlatformDefinition:
 
 
 @dataclass(frozen=True)
-class DecisionThresholds:
-    """Linear decision boundary for binary Male/Female calls.
-
-    The Rust defaults (slope=0.3566, intercept=0.2738) are the result of a
-    fit on real microarray data — change only with empirical evidence.
-    """
-
-    slope: float = _DEFAULT_SLOPE
-    intercept: float = _DEFAULT_INTERCEPT
-
-
-@dataclass(frozen=True)
 class AlgorithmConstants:
     """PAR/non-PAR ranges for a given build."""
 
@@ -206,7 +197,6 @@ class VariantInfo:
 class InferenceConfig:
     build: GenomeBuild
     platform: PlatformDefinition
-    thresholds: Optional[DecisionThresholds] = None
 
 
 @dataclass
@@ -220,6 +210,10 @@ class EvidenceReport:
     y_genome_density: Optional[float] = None
     x_autosome_het_ratio: Optional[float] = None
     composite_sex_index: Optional[float] = None
+    #: 1 or 2, or ``None`` when the X calls do not tell.
+    x_copies: Optional[int] = None
+    #: Whether a Y chromosome was read, or ``None`` when the Y calls do not tell.
+    has_y: Optional[bool] = None
 
     auto_valid_count: int = 0
     auto_het_count: int = 0
@@ -313,7 +307,7 @@ class SexInferenceAccumulator:
     finalise with `finish()`.
     """
 
-    __slots__ = ("_config", "_constants", "_counts")
+    __slots__ = ("_config", "_constants", "_counts", "_x_windows")
 
     def __init__(self, config: InferenceConfig) -> None:
         if not isinstance(config, InferenceConfig):
@@ -322,6 +316,7 @@ class SexInferenceAccumulator:
         self._constants = AlgorithmConstants.from_build(config.build)
         # In the order of the counts in `EvidenceReport`.
         self._counts = np.zeros(8, dtype=np.int64)
+        self._x_windows = set()
 
     def add(self, chrom, pos: int, is_heterozygous: bool) -> "SexInferenceAccumulator":
         """Add one observation. Returns self for chaining.
@@ -345,6 +340,7 @@ class SexInferenceAccumulator:
             elif c.is_in_x_non_par(pos_int):
                 self._counts[2] += 1
                 self._counts[3] += het
+                self._x_windows.add(pos_int // _X_WINDOW)
         else:  # Y
             if c.is_in_y_par(pos_int):
                 self._counts[7] += 1
@@ -408,11 +404,12 @@ class SexInferenceAccumulator:
                 on_y & c.is_in_y_par(pos),
             )
         ]
+        self._x_windows.update(np.unique(pos[x_non_par] // _X_WINDOW).tolist())
         return self
 
     def snapshot(self) -> EvidenceReport:
         """Return current raw counts (does not run the classification)."""
-        return EvidenceReport(None, None, None, *self._counts.tolist())
+        return EvidenceReport(None, None, None, None, None, *self._counts.tolist())
 
     def finish(self) -> InferenceResult:
         """Compute the final inference. Does not consume the accumulator."""
@@ -468,23 +465,64 @@ class SexInferenceAccumulator:
         report.x_autosome_het_ratio = x_auto_ratio
         report.composite_sex_index = composite
 
-        thresholds = self._config.thresholds or DecisionThresholds()
-        final_call = _classify(y_density, x_auto_ratio, thresholds)
+        if report.auto_het_count >= _MIN_AUTOSOMAL_HETS and report.x_non_par_valid_count > 0:
+            observed = report.x_non_par_het_count / report.x_non_par_valid_count
+            two = _side_of_gap(
+                observed,
+                report.auto_het_count / report.auto_valid_count,
+                _X_HET_RATIO_GAP,
+                # More heterozygous calls than windows, seen or expected, are one for each window.
+                lambda rate: min(
+                    report.x_non_par_valid_count, len(self._x_windows) / max(rate, observed)
+                ),
+            )
+            report.x_copies = None if two is None else 1 + two
+        # A Y without a missing call may be a list of only those loci that were called.
+        if (
+            report.y_non_par_valid_count < platform.n_attempted_y_nonpar
+            and report.auto_valid_count > 0
+        ):
+            report.has_y = _side_of_gap(
+                report.y_non_par_valid_count / platform.n_attempted_y_nonpar,
+                report.auto_valid_count / platform.n_attempted_autosomes,
+                _Y_DENSITY_GAP,
+                lambda rate: platform.n_attempted_y_nonpar,
+            )
+
+        final_call = _CALLS.get((report.x_copies, report.has_y), InferredSex.INDETERMINATE)
         return InferenceResult(final_call=final_call, report=report)
 
 
-def _classify(
-    y_density: Optional[float],
-    x_auto_ratio: Optional[float],
-    thresholds: DecisionThresholds,
-) -> InferredSex:
-    if y_density is None:
-        # No Y locus was looked at, which is not the same as Y being absent.
-        x_is_diploid = x_auto_ratio is not None and x_auto_ratio >= _DIPLOID_X_HET_RATIO
-        return InferredSex.FEMALE if x_is_diploid else InferredSex.INDETERMINATE
-    x = x_auto_ratio if x_auto_ratio is not None else 0.0
-    threshold = thresholds.slope * x + thresholds.intercept
-    return InferredSex.MALE if y_density > threshold else InferredSex.FEMALE
+# By the number of X chromosomes and whether there is a Y. Anything else is no call.
+_CALLS = {
+    (1, True): InferredSex.MALE,
+    (1, None): InferredSex.MALE,
+    (None, True): InferredSex.MALE,
+    (2, False): InferredSex.FEMALE,
+    (2, None): InferredSex.FEMALE,
+    (None, False): InferredSex.FEMALE,
+}
+
+
+def _side_of_gap(
+    observed: float,
+    autosomal: float,
+    gap: Tuple[float, float],
+    trials: Callable[[float], float],
+) -> Optional[bool]:
+    """``side_of_gap`` of src/lib.rs."""
+
+    def excludes(other: float) -> bool:
+        terms = ((observed, other), (1.0 - observed, 1.0 - other))
+        divergence = sum(p * math.log(p / q) for p, q in terms if p > 0.0)
+        return trials(other) * divergence >= _LOG_ODDS_NEEDED
+
+    low, high = (edge * autosomal for edge in gap)
+    if observed < low and excludes(high):
+        return False
+    if observed > high and excludes(low):
+        return True
+    return None
 
 
 class SexInferer:
@@ -498,13 +536,8 @@ class SexInferer:
         self,
         build: Union[str, GenomeBuild],
         platform: PlatformDefinition,
-        thresholds: Optional[DecisionThresholds] = None,
     ) -> None:
-        self.config = InferenceConfig(
-            build=GenomeBuild.parse(build),
-            platform=platform,
-            thresholds=thresholds,
-        )
+        self.config = InferenceConfig(build=GenomeBuild.parse(build), platform=platform)
 
     def accumulator(self) -> SexInferenceAccumulator:
         return SexInferenceAccumulator(self.config)
@@ -569,9 +602,8 @@ def infer_from_records(
     *,
     build: Union[str, GenomeBuild],
     platform: PlatformDefinition,
-    thresholds: Optional[DecisionThresholds] = None,
 ) -> InferenceResult:
-    return SexInferer(build, platform, thresholds).infer_from_records(records)
+    return SexInferer(build, platform).infer_from_records(records)
 
 
 def infer_from_vcf(
@@ -579,11 +611,10 @@ def infer_from_vcf(
     *,
     build: Union[str, GenomeBuild],
     platform: PlatformDefinition,
-    thresholds: Optional[DecisionThresholds] = None,
     sample: Optional[Union[str, int]] = None,
     chunk_size: int = 50_000,
 ) -> InferenceResult:
-    return SexInferer(build, platform, thresholds).infer_from_vcf(
+    return SexInferer(build, platform).infer_from_vcf(
         vcf_path, sample=sample, chunk_size=chunk_size
     )
 
@@ -593,10 +624,9 @@ def infer_from_plink(
     *,
     build: Union[str, GenomeBuild],
     platform: PlatformDefinition,
-    thresholds: Optional[DecisionThresholds] = None,
     sample: Union[str, int] = 0,
 ) -> InferenceResult:
-    return SexInferer(build, platform, thresholds).infer_from_plink(prefix, sample=sample)
+    return SexInferer(build, platform).infer_from_plink(prefix, sample=sample)
 
 
 def _open_text(path: Union[str, os.PathLike]):

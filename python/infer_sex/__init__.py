@@ -1,7 +1,7 @@
 """Infer genetic sex from variant data.
 
 Pythonic port of the upstream Rust `infer_sex` crate. The algorithm and all
-constants (PAR/non-PAR coordinates per build, decision thresholds, epsilon)
+constants (PAR/non-PAR coordinates per build, the rule for the call, epsilon)
 are kept byte-identical to the Rust reference so calls match across
 languages.
 
@@ -38,7 +38,6 @@ from ._api import (
     InferenceResult,
     EvidenceReport,
     PlatformDefinition,
-    DecisionThresholds,
     AlgorithmConstants,
     GenomeBuild,
     Chromosome,
@@ -61,7 +60,6 @@ __all__ = [
     "InferenceResult",
     "EvidenceReport",
     "PlatformDefinition",
-    "DecisionThresholds",
     "AlgorithmConstants",
     "GenomeBuild",
     "Chromosome",

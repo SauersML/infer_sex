@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "infer_sex"
-version = "0.1.0"
+version = "0.2.0"
 description = "Infer genetic sex from variant data — Python port of the SauersML/infer_sex Rust crate."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
